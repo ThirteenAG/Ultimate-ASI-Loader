@@ -5,6 +5,8 @@
 #include "../common/sentinels.hpp"
 #include <miniz.h>
 #include <chrono>
+#include <dbghelp.h>
+#pragma comment(lib, "dbghelp.lib")
 
 using namespace runner;
 
@@ -1148,6 +1150,166 @@ ARCH_TEST("crash reports: a crash the game's filter handles or exits on is still
         auto rep = OnlyReport(sb, true);
         CHECK(Contains(rep.text, "EXCEPTION_ACCESS_VIOLATION"));
     }
+}
+
+namespace
+{
+    // the exception stream of a minidump
+    struct DumpException
+    {
+        bool ok = false;
+        DWORD threadId = 0, code = 0;
+        ULONG64 address = 0, ip = 0; // ip: from the exception's thread context
+        ULONG64 info[2] = {};
+    };
+
+    DumpException ReadDumpException(const fs::path& dmp, bool x64)
+    {
+        DumpException out;
+        std::string bytes = ReadFileBytes(dmp);
+        if (bytes.size() < sizeof(MINIDUMP_HEADER)) return out;
+        PMINIDUMP_DIRECTORY dir = nullptr;
+        PVOID stream = nullptr;
+        ULONG size = 0;
+        if (!MiniDumpReadDumpStream(bytes.data(), ExceptionStream, &dir, &stream, &size) || size < sizeof(MINIDUMP_EXCEPTION_STREAM)) return out;
+        auto es = (const MINIDUMP_EXCEPTION_STREAM*)stream;
+        out.threadId = es->ThreadId;
+        out.code = es->ExceptionRecord.ExceptionCode;
+        out.address = es->ExceptionRecord.ExceptionAddress;
+        out.info[0] = es->ExceptionRecord.NumberParameters > 0 ? es->ExceptionRecord.ExceptionInformation[0] : 0;
+        out.info[1] = es->ExceptionRecord.NumberParameters > 1 ? es->ExceptionRecord.ExceptionInformation[1] : 0;
+        size_t ctx = es->ThreadContext.Rva, ipOffset = x64 ? 0xF8 : 0xB8; // CONTEXT::Rip / x86 CONTEXT::Eip
+        if (ctx + ipOffset + 8 > bytes.size() || es->ThreadContext.DataSize < ipOffset + (x64 ? 8 : 4)) return out;
+        out.ip = x64 ? *(const ULONG64*)(bytes.data() + ctx + ipOffset) : *(const DWORD*)(bytes.data() + ctx + ipOffset);
+        out.ok = true;
+        return out;
+    }
+
+    // the host's first crash: writing to address 0 on the main thread
+    void CheckDumpIsFirstCrash(const CrashReport& rep, const Arch& arch, DWORD mainThread)
+    {
+        auto e = ReadDumpException(rep.dmp, arch.is64());
+        REQUIRE_MSG(e.ok, "the minidump has an exception stream");
+        CHECK_EQ(e.threadId, mainThread);
+        CHECK_EQ(e.code, (DWORD)EXCEPTION_ACCESS_VIOLATION);
+        CHECK_EQ(e.info[0], (ULONG64)1); // write
+        CHECK_EQ(e.info[1], (ULONG64)0);
+        CHECK_EQ(e.ip, e.address);
+    }
+
+    DWORD MainThread(const RunResult& r)
+    {
+        auto calls = r.Events("host", "host_filter_called");
+        REQUIRE_MSG(!calls.empty(), "the game's filter ran");
+        return (DWORD)std::stoul(calls.front()->get("tid"));
+    }
+}
+
+// GTA SA's ModLoader unloads all plugins from its crash handler; a game thread then runs code of an unloaded plugin.
+ARCH_TEST("crash reports: an exception on another thread while the game's filter handles the crash reports the crash", "[crashdumps]")
+{
+    struct Case
+    {
+        const wchar_t* mode;
+        DWORD exitCode, exitCode2;
+    };
+    for (const Case& c : { Case{ L"unload", (DWORD)EXCEPTION_ACCESS_VIOLATION, (DWORD)EXCEPTION_ACCESS_VIOLATION }, Case{ L"unloadexit", 9u, 9u },
+                           Case{ L"unloadexitfirst", 10u, (DWORD)EXCEPTION_ACCESS_VIOLATION } })
+    {
+        Sandbox sb(arch);
+        sb.Loader();
+        sb.Host(L"dinput8");
+        sb.Mkdir(L"CrashDumps");
+        sb.Copy(arch.fakeOriginal(), L"hotplugin.dll");
+        RunOptions o;
+        o.timeoutMs = 60000;
+        auto r = sb.Run({ L"hotloop:hotplugin.dll", std::wstring(L"setfilter:") + c.mode, L"crash" }, o);
+        INFO(ut::narrow(c.mode));
+        REQUIRE_MSG(!r.timedOut, "the process hung");
+        auto hot = r.Last("host", "hotloop");
+        REQUIRE(hot);
+        REQUIRE_EQ(hot->get("ok"), std::string("1"));
+        auto calls = r.Events("host", "host_filter_called");
+        REQUIRE_EQ(calls.size(), (size_t)2);
+        CHECK_EQ(calls[1]->get("tid"), hot->get("tid"));
+        CHECK_MSG(r.exitCode == c.exitCode || r.exitCode == c.exitCode2, std::to_string(r.exitCode));
+        auto rep = OnlyReport(sb, true);
+        DWORD main = (DWORD)std::stoul(hot->get("main"));
+        CHECK_EQ(MainThread(r), main);
+        CheckDumpIsFirstCrash(rep, arch, main);
+        CHECK_MSG(Contains(rep.text, "Location:  game.exe+0x"), rep.text.substr(0, 1500));
+        CHECK_MSG(Contains(rep.text, "address 0x" + std::string(arch.is64() ? 16 : 8, '0') + " (null pointer)"), rep.text.substr(0, 1500));
+        CHECK_MSG(Contains(rep.text, "Then:      while the game's crash handler ran, a second exception happened on thread " + hot->get("tid") + ": "), rep.text.substr(0, 1500));
+        CHECK_MSG(Contains(rep.text, "hotplugin.dll+0x"), rep.text.substr(0, 1500));
+        CHECK_MSG(Contains(rep.text, "(unloaded module)"), rep.text.substr(0, 1500));
+        CHECK(Contains(rep.text, "Second exception (while the game's crash handler ran)"));
+        CHECK(Contains(rep.text, "End of report."));
+    }
+}
+
+ARCH_TEST("crash reports: an exception inside the game's filter reports the crash it handles", "[crashdumps]")
+{
+    for (const wchar_t* mode : { L"nested", L"faulty" })
+    {
+        Sandbox sb(arch);
+        sb.Loader();
+        sb.Host(L"dinput8");
+        sb.Mkdir(L"CrashDumps");
+        RunOptions o;
+        o.timeoutMs = 60000;
+        auto r = sb.Run({ std::wstring(L"setfilter:") + mode, L"crash" }, o);
+        INFO(ut::narrow(mode));
+        REQUIRE_MSG(!r.timedOut, "the process hung");
+        CHECK_EQ(r.exitCode, (DWORD)EXCEPTION_ACCESS_VIOLATION);
+        auto rep = OnlyReport(sb, true);
+        CheckDumpIsFirstCrash(rep, arch, MainThread(r));
+        CHECK_MSG(Contains(rep.text, "Location:  game.exe+0x"), rep.text.substr(0, 1500));
+        std::string then = mode[0] == L'n' ? "Then:      while the game's crash handler ran, a second exception happened on this thread: "
+                                           : "Then:      the game's crash handler crashed itself with ";
+        CHECK_MSG(Contains(rep.text, then + "EXCEPTION_ACCESS_VIOLATION (0xC0000005): writing address 0x" + std::string(arch.is64() ? 14 : 6, '0') + "24"),
+                  rep.text.substr(0, 1500));
+        CHECK(Contains(rep.text, "End of report."));
+    }
+}
+
+ARCH_TEST("crash reports: a single crash lists no second exception", "[crashdumps]")
+{
+    for (const wchar_t* filter : { L"", L"setfilter:exit" })
+    {
+        Sandbox sb(arch);
+        sb.Loader();
+        sb.Host(L"dinput8");
+        sb.Mkdir(L"CrashDumps");
+        std::vector<std::wstring> actions;
+        if (*filter) actions.push_back(filter);
+        actions.push_back(L"crashthread");
+        auto r = sb.Run(actions);
+        auto rep = OnlyReport(sb, true);
+        auto e = ReadDumpException(rep.dmp, arch.is64());
+        REQUIRE(e.ok);
+        CHECK_EQ(e.code, (DWORD)EXCEPTION_ACCESS_VIOLATION);
+        CHECK_EQ(e.ip, e.address);
+        CHECK(!Contains(rep.text, "Then:"));
+        CHECK(!Contains(rep.text, "Second exception"));
+    }
+}
+
+ARCH_TEST("crash reports: a non-continuable exception is reported before the game's filter runs", "[crashdumps]")
+{
+    Sandbox sb(arch);
+    sb.Loader();
+    sb.Host(L"dinput8");
+    sb.Mkdir(L"CrashDumps");
+    RunOptions o;
+    o.timeoutMs = 60000;
+    auto r = sb.Run({ L"setfilter", L"raise:noncontinuable" }, o);
+    REQUIRE_MSG(!r.timedOut, "the process hung");
+    CHECK_EQ(r.Events("host", "resumed").size(), (size_t)0);
+    auto rep = OnlyReport(sb, true);
+    auto e = ReadDumpException(rep.dmp, arch.is64());
+    REQUIRE(e.ok);
+    CHECK_EQ(e.code, (DWORD)0xE0001234);
+    CHECK_MSG(Contains(rep.text, "(non-continuable)"), rep.text.substr(0, 1500));
 }
 
 ARCH_TEST("DisableCrashDumps=1 or a missing CrashDumps folder disables crash dumps", "[crashdumps][ini]")

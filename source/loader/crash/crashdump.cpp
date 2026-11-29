@@ -87,23 +87,54 @@ namespace crashdump
             return g.env.fullMemory ? 10 * 60 * 1000 : 2 * 60 * 1000;
         }
 
-        // Whether this thread is inside the loader: it owns the loader lock (DllMain, TLS callbacks) or the current load
+        // Whether a thread is inside the loader: it owns the loader lock (DllMain, TLS callbacks) or the current load
         // (Windows 10+, which sends DLL load notifications with that). Another thread can't load a DLL until it leaves.
-        bool InsideLoader()
+        bool InsideLoader(const BYTE* teb, DWORD threadId)
         {
-            auto teb = (const BYTE*)NtCurrentTeb();
 #ifdef _WIN64
-            auto peb = *(const BYTE* const*)(teb + 0x60);
+            auto peb = *(const BYTE* const*)((const BYTE*)NtCurrentTeb() + 0x60);
             auto lock = *(RTL_CRITICAL_SECTION* const*)(peb + 0x110);
-            WORD sameTebFlags = *(const WORD*)(teb + 0x17EE);
+            constexpr size_t kSameTebFlags = 0x17EE;
 #else
-            auto peb = *(const BYTE* const*)(teb + 0x30);
+            auto peb = *(const BYTE* const*)((const BYTE*)NtCurrentTeb() + 0x30);
             auto lock = *(RTL_CRITICAL_SECTION* const*)(peb + 0xA0);
-            WORD sameTebFlags = *(const WORD*)(teb + 0xFCA);
+            constexpr size_t kSameTebFlags = 0xFCA;
 #endif
             constexpr WORD kLoadOwner = 0x1000, kLoaderWorker = 0x2000;
-            if (lock && (DWORD)(ULONG_PTR)lock->OwningThread == GetCurrentThreadId()) return true;
-            return (sameTebFlags & (kLoadOwner | kLoaderWorker)) != 0;
+            if (lock && (DWORD)(ULONG_PTR)lock->OwningThread == threadId) return true;
+            return teb && (*(const WORD*)(teb + kSameTebFlags) & (kLoadOwner | kLoaderWorker)) != 0;
+        }
+
+        bool InsideLoader()
+        {
+            return InsideLoader((const BYTE*)NtCurrentTeb(), GetCurrentThreadId());
+        }
+
+        // another thread, which keeps running while the report is written
+        bool ThreadInsideLoader(DWORD threadId)
+        {
+            if (threadId == GetCurrentThreadId()) return InsideLoader();
+            struct
+            {
+                LONG exitStatus;
+                PVOID tebBase;
+                ULONG_PTR clientId[2];
+                ULONG_PTR affinity;
+                LONG priority, basePriority;
+            } info{};
+            using NtQueryInformationThreadFn = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+            auto query = (NtQueryInformationThreadFn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread");
+            HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, threadId);
+            bool gotTeb = h && query && query(h, 0 /* ThreadBasicInformation */, &info, sizeof(info), nullptr) >= 0;
+            if (h) CloseHandle(h);
+            __try
+            {
+                return InsideLoader(gotTeb ? (const BYTE*)info.tebBase : nullptr, threadId);
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+                return false;
+            }
         }
 
         // Inside the loader the reporter can't recover from a wait on its locks, so it is given up once it makes no
@@ -129,6 +160,107 @@ namespace crashdump
                 }
                 if (now - last > kStall || now - start > Timeout()) return;
             }
+        }
+
+        // The exception a game filter is handling. A game's crash handler often tears the game down before it returns
+        // or ends the process (GTA SA's ModLoader unloads all plugins): a thread that runs their code then faults, or
+        // the handler faults itself. The report is for the first exception and lists the second.
+        struct FirstException
+        {
+            volatile LONG state = 0; // 0 none, 1 being written, 2 set
+            DWORD threadId = 0;
+            EXCEPTION_POINTERS* original = nullptr;
+            bool insideLoader = false;
+            // copies: the thread may leave its filter (ExitThread) while the report is written
+            EXCEPTION_RECORD record{}, nested{};
+            CONTEXT context{};
+            EXCEPTION_POINTERS pointers{};
+        } g_first;
+
+        volatile LONG g_secondState = 0; // like FirstException::state
+        const EXCEPTION_POINTERS* g_secondOriginal = nullptr;
+        SecondException g_second;
+
+        void CopyRecord(const EXCEPTION_RECORD* from, EXCEPTION_RECORD& to, EXCEPTION_RECORD* nested)
+        {
+            __try
+            {
+                to = *from;
+                if (nested && to.ExceptionRecord)
+                {
+                    *nested = *to.ExceptionRecord;
+                    nested->ExceptionRecord = nullptr;
+                    to.ExceptionRecord = nested;
+                }
+                else
+                    to.ExceptionRecord = nullptr;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+                to.ExceptionRecord = nullptr;
+            }
+        }
+
+        bool IsFirst(const EXCEPTION_POINTERS* ep)
+        {
+            return g_first.state == 2 && g_first.original == ep && g_first.threadId == GetCurrentThreadId();
+        }
+
+        void NoteSecond(const EXCEPTION_RECORD* record, const EXCEPTION_POINTERS* ep, bool inHandler)
+        {
+            if (g_first.state != 2 || InterlockedCompareExchange(&g_secondState, 1, 0) != 0) return;
+            g_second.threadId = GetCurrentThreadId();
+            g_second.inHandler = inHandler;
+            CopyRecord(record, g_second.record, nullptr);
+            g_secondOriginal = ep;
+            InterlockedExchange(&g_secondState, 2);
+        }
+
+        // Before the game's filter runs: the first exception becomes the crash in progress.
+        void NoteException(EXCEPTION_POINTERS* ep)
+        {
+            if (InterlockedCompareExchange(&g_first.state, 1, 0) == 0)
+            {
+                InterlockedExchange(&g_secondState, 0);
+                g_first.threadId = GetCurrentThreadId();
+                g_first.original = ep;
+                g_first.insideLoader = InsideLoader();
+                CopyRecord(ep->ExceptionRecord, g_first.record, &g_first.nested);
+                __try
+                {
+                    g_first.context = *ep->ContextRecord;
+                    g_first.context.ContextFlags &= ~0x40ul; // CONTEXT_XSTATE: the extended state is not part of the copy
+                }
+                __except (EXCEPTION_EXECUTE_HANDLER)
+                {
+                }
+                g_first.pointers = { &g_first.record, &g_first.context };
+                InterlockedExchange(&g_first.state, 2);
+            }
+            else if (!IsFirst(ep))
+            {
+                for (int i = 0; i < 100000 && g_first.state == 1; ++i) YieldProcessor();
+                NoteSecond(ep->ExceptionRecord, ep, false);
+            }
+        }
+
+        // the game's filter continued from it
+        void ForgetException(const EXCEPTION_POINTERS* ep)
+        {
+            if (IsFirst(ep))
+            {
+                InterlockedExchange(&g_secondState, 0);
+                InterlockedExchange(&g_first.state, 0);
+            }
+            else if (g_secondState == 2 && g_secondOriginal == ep && g_second.threadId == GetCurrentThreadId())
+                InterlockedExchange(&g_secondState, 0);
+        }
+
+        // Another thread's exception is still in the game's filter. If the filter continues from it, this exception
+        // is the crash; while the filter is busy, it most likely tears the game down because of the first one.
+        void WaitForFirst()
+        {
+            for (int i = 0; i < 100 && !g.crashing && g_first.state != 0 && g_first.threadId != GetCurrentThreadId(); ++i) Sleep(10);
         }
 
         // param: non-null for the warm-up dump, which leaves out all threads and modules
@@ -554,6 +686,7 @@ namespace crashdump
         void ReportCrash(EXCEPTION_POINTERS* ep)
         {
             if (g.onCrash) g.onCrash(); // e.g. make the file hooks pass through: the reporter must not block on their locks
+            WaitForFirst();
             if (InterlockedCompareExchange(&g.crashing, 1, 0) != 0)
             {
                 // another thread is already reporting (or this one already did), wait for it
@@ -569,9 +702,23 @@ namespace crashdump
                 SetThreadPriority(g.housekeeping, THREAD_PRIORITY_NORMAL);
                 WaitForSingleObject(g.housekeeping, g.housekeepingStarted ? 5000 : 200);
             }
-            g.crash.ep = ep;
-            g.crash.threadId = GetCurrentThreadId();
-            g.crash.insideLoader = InsideLoader();
+            if (g_first.state == 2 && !IsFirst(ep))
+            {
+                // a second exception while the game's filter handles the first: the first is the crash
+                NoteSecond(ep->ExceptionRecord, ep, false);
+                g.crash.ep = &g_first.pointers;
+                g.crash.threadId = g_first.threadId;
+                g.crash.crashedInLoader = g_first.insideLoader;
+                // that thread still runs, and may be unloading plugins
+                g.crash.insideLoader = g_first.insideLoader || InsideLoader() || ThreadInsideLoader(g_first.threadId);
+            }
+            else
+            {
+                g.crash.ep = ep;
+                g.crash.threadId = GetCurrentThreadId();
+                g.crash.insideLoader = g.crash.crashedInLoader = InsideLoader();
+            }
+            g.crash.second = g_first.state == 2 && g_secondState == 2 ? &g_second : nullptr;
             GetLocalTime(&g.crash.localTime);
             // the reporter thread can't start under the loader lock (crash during DLL init), so report from here
             bool alive = g.reporter && g.reporterStarted && WaitForSingleObject(g.reporter, 0) == WAIT_TIMEOUT;
@@ -590,6 +737,12 @@ namespace crashdump
             ShowCursor(TRUE);
         }
 
+        int NoteHandlerFault(const EXCEPTION_POINTERS* fault)
+        {
+            NoteSecond(fault->ExceptionRecord, nullptr, true);
+            return EXCEPTION_EXECUTE_HANDLER;
+        }
+
         LONG CallGameFilter(LPTOP_LEVEL_EXCEPTION_FILTER filter, EXCEPTION_POINTERS* ep)
         {
             EXCEPTION_POINTERS* outer = GameFilterException();
@@ -599,7 +752,7 @@ namespace crashdump
             {
                 result = filter(ep);
             }
-            __except (EXCEPTION_EXECUTE_HANDLER)
+            __except (NoteHandlerFault(GetExceptionInformation()))
             {
                 result = EXCEPTION_CONTINUE_SEARCH; // a broken filter must not hide the crash
             }
@@ -609,9 +762,11 @@ namespace crashdump
 
         // The game's filter decides first: DRM and some engines raise exceptions on purpose and continue from their
         // filter. Whatever ends the process gets a report: the filter returning, or exiting from inside (hooks below).
+        // An exception that happens while a game filter handles another one is reported as part of that crash.
         LONG WINAPI Filter(EXCEPTION_POINTERS* ep)
         {
             if (GetCurrentThreadId() == g.reporterId) return EXCEPTION_CONTINUE_SEARCH;
+            NoteException(ep);
             // these can't be continued, and calling the game's filter can end the process out of reach (the CRT's
             // filter fail-fasts on C++ exceptions, a second stack overflow kills it): report first
             bool fatal = (ep->ExceptionRecord->ExceptionFlags & EXCEPTION_NONCONTINUABLE) || ep->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW;
@@ -620,7 +775,11 @@ namespace crashdump
             if (auto filter = (LPTOP_LEVEL_EXCEPTION_FILTER)g.gameFilter)
             {
                 result = CallGameFilter(filter, ep);
-                if (result == EXCEPTION_CONTINUE_EXECUTION) return result;
+                if (result == EXCEPTION_CONTINUE_EXECUTION)
+                {
+                    ForgetException(ep);
+                    return result;
+                }
             }
             if (!fatal) ReportCrash(ep);
             return result;

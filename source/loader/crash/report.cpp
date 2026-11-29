@@ -451,6 +451,51 @@ namespace crashdump::detail
             }
         }
 
+        // A module that was loaded there before, from the loader's list of the last unloads (names cut to 31 characters).
+        struct UnloadedModule
+        {
+            uintptr_t base = 0;
+            wchar_t name[33] = {};
+        };
+
+        bool FindUnloaded(uintptr_t addr, UnloadedModule& out)
+        {
+            using RtlGetUnloadEventTraceExFn = void(NTAPI*)(PULONG * elementSize, PULONG * elementCount, PVOID * eventTrace);
+            auto get = (RtlGetUnloadEventTraceExFn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetUnloadEventTraceEx");
+            if (!get) return false;
+            struct Event
+            {
+                PVOID base;
+                SIZE_T size;
+                ULONG sequence;
+                ULONG timeDateStamp;
+                ULONG checkSum;
+                WCHAR name[32];
+            };
+            __try
+            {
+                PULONG elementSize = nullptr, elementCount = nullptr;
+                PVOID trace = nullptr;
+                get(&elementSize, &elementCount, &trace);
+                if (!elementSize || !elementCount || !trace || *elementSize < sizeof(Event)) return false;
+                auto events = *(const BYTE* const*)trace;
+                const Event* best = nullptr;
+                for (ULONG i = 0; events && i < *elementCount && i < 1024; ++i)
+                {
+                    auto e = (const Event*)(events + (size_t)i * *elementSize);
+                    if (e->base && addr >= (uintptr_t)e->base && addr - (uintptr_t)e->base < e->size && (!best || e->sequence > best->sequence)) best = e;
+                }
+                if (!best) return false;
+                out.base = (uintptr_t)best->base;
+                wcsncpy_s(out.name, best->name, 32);
+                return true;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+                return false;
+            }
+        }
+
         // "module+0x1234 (Function+0x12) [file.cpp:42]"
         void WriteLocation(Writer& w, const Environment& env, uintptr_t addr, bool symbols = true)
         {
@@ -463,6 +508,12 @@ namespace crashdump::detail
                 {
                     w.Raw("snippet ");
                     w.Raw(text);
+                    return;
+                }
+                UnloadedModule u;
+                if (FindUnloaded(addr, u))
+                {
+                    w.Printf("%ls+0x%IX (unloaded module)", u.name, (size_t)(addr - u.base));
                     return;
                 }
                 w.Raw("<unknown module>");
@@ -638,6 +689,7 @@ namespace crashdump::detail
                 w.Printf(": %s address " CRASH_PTR, op == 0 ? "reading" : op == 1 ? "writing" : op == 8 ? "executing (DEP) at" : "accessing", at);
                 if (at < 0x10000) w.Raw(" (null pointer)");
                 else if (const ModuleInfo* m = FindModule(at)) w.Printf(" (%ls+0x%IX)", m->Name(), (size_t)(at - m->base));
+                else if (UnloadedModule u; FindUnloaded(at, u)) w.Printf(" (%ls+0x%IX, unloaded module)", u.name, (size_t)(at - u.base));
                 if (er->ExceptionCode == 0xC0000006 && er->NumberParameters >= 3) w.Printf(", NTSTATUS 0x%08IX", (size_t)er->ExceptionInformation[2]);
             }
             else if (er->ExceptionCode == 0xE06D7363)
@@ -1661,7 +1713,19 @@ namespace crashdump::detail
         w.Printf("Thread:    %lu", crash.threadId);
         if (crash.threadId == GetThreadId(GetCurrentThread())) w.Raw(" (reporter)");
         w.NewLine();
-        if (crash.insideLoader) w.Line("Loader:    the crash happened while Windows was loading a DLL (in a DllMain or a DLL load notification)");
+        if (crash.crashedInLoader) w.Line("Loader:    the crash happened while Windows was loading a DLL (in a DllMain or a DLL load notification)");
+        if (const SecondException* s = crash.second)
+        {
+            if (s->inHandler) w.Raw("Then:      the game's crash handler crashed itself with ");
+            else if (s->threadId == crash.threadId) w.Raw("Then:      while the game's crash handler ran, a second exception happened on this thread: ");
+            else w.Printf("Then:      while the game's crash handler ran, a second exception happened on thread %lu: ", s->threadId);
+            WriteExceptionText(w, &s->record, env);
+            w.NewLine();
+            w.Raw("           at ");
+            WriteLocation(w, env, (uintptr_t)s->record.ExceptionAddress);
+            w.NewLine();
+            w.Line("           (a result of the crash above; this report and the minidump are for the crash above)");
+        }
 
         const ModuleInfo* involved[16];
         int nInvolved = 0;
@@ -1727,6 +1791,24 @@ namespace crashdump::detail
                 w.Raw(")");
             }
             w.NewLine();
+        }
+        if (const SecondException* s = crash.second)
+        {
+            const EXCEPTION_RECORD* r = &s->record;
+            w.Heading("Second exception (while the game's crash handler ran)");
+            WriteExceptionText(w, r, env);
+            w.NewLine();
+            w.Printf("Thread:    %lu", s->threadId);
+            if (s->inHandler) w.Raw(" (in the crash handler)");
+            w.NewLine();
+            w.Raw("Address:   ");
+            WriteLocation(w, env, (uintptr_t)r->ExceptionAddress);
+            w.NewLine();
+            WriteFindIt(w, (uintptr_t)r->ExceptionAddress, "           ", false);
+            w.Printf("Flags:     0x%08lX%s", r->ExceptionFlags, (r->ExceptionFlags & EXCEPTION_NONCONTINUABLE) ? " (non-continuable)" : "");
+            w.NewLine();
+            for (DWORD i = 0; i < r->NumberParameters && i < EXCEPTION_MAXIMUM_PARAMETERS; ++i)
+                w.Line("Param[%lu]:  " CRASH_PTR, i, (uintptr_t)r->ExceptionInformation[i]);
         }
 
         w.Heading("Call stack");

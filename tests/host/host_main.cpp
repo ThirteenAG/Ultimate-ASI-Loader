@@ -21,8 +21,13 @@
 //   vrm:<path>  vrmA:<path>      RemoveVirtualFileFromOverloadW/A
 //   vpath:<orig>|<target>|<prio> vpathA:...  AddVirtualPathForOverloadW/A
 //   vpathrm:<orig> vpathrmA:<orig>           RemoveVirtualPathFromOverloadW/A
-//   setfilter[:<mode>]           SetUnhandledExceptionFilter(host filter); mode continue, handle, exit or terminate
-//   raise                        continuable RaiseException, then "resumed"
+//   setfilter[:<mode>]           SetUnhandledExceptionFilter(host filter); mode continue, handle, exit or terminate;
+//                                a second exception while it handles the crash: unload (frees the hotloop DLL, whose
+//                                thread then faults), unloadexit (then ExitProcess(9) from the filter call for that one),
+//                                unloadexitfirst (ExitProcess(10) from the first call after it), nested (on the same
+//                                thread through UnhandledExceptionFilter), faulty (the filter faults)
+//   hotloop:<dll>                LoadLibraryW(dll), a new thread calls its timeGetTime export in a loop
+//   raise[:noncontinuable]       RaiseException(0xE0001234), continuable unless noncontinuable, then "resumed"
 //   patched:<dll>|<function>     whether the function's code starts with a jump (an inline hook)
 //   crash                        access violation, WER UI suppressed
 //   throw:<message>              unhandled std::runtime_error(message)
@@ -511,13 +516,79 @@ static Host* g_host = nullptr;
 
 static std::wstring g_filterMode; // setfilter:<mode>
 
-static LONG WINAPI HostUnhandledFilter(EXCEPTION_POINTERS*)
+static volatile LONG g_filterDepth = 0;
+static HANDLE g_secondFilterCall = nullptr;
+
+// hotloop:<dll>: a game thread that keeps calling a plugin's code, like hooks the game calls every frame
+static HMODULE g_hotPlugin = nullptr;
+static HANDLE g_hotThread = nullptr;
+
+static DWORD WINAPI HotLoop(void* fn)
 {
+    auto call = (DWORD(WINAPI*)())fn;
+    for (;;) call();
+}
+
+static void FaultInFilter()
+{
+    volatile int* p = (volatile int*)0x24;
+    *p = 1;
+}
+
+// A library's own top-level handler around the code, as thread wrappers have.
+static void NestedUnhandled()
+{
+    __try
+    {
+        FaultInFilter();
+    }
+    __except (UnhandledExceptionFilter(GetExceptionInformation()))
+    {
+    }
+}
+
+// unload*, nested, faulty: a crash handler that runs into another exception while it handles the crash
+static LONG SecondExceptionFilter()
+{
+    if (g_filterMode == L"faulty") FaultInFilter();
+    if (g_filterMode == L"nested") NestedUnhandled();
+    if (g_filterMode.starts_with(L"unload"))
+    {
+        // GTA SA's ModLoader: unloads the plugins from its crash handler while game threads still call them
+        while (g_hotPlugin && FreeLibrary(g_hotPlugin)) {}
+        if (g_filterMode == L"unloadexitfirst")
+        {
+            WaitForSingleObject(g_secondFilterCall, 10000);
+            ExitProcess(10);
+        }
+        if (g_hotThread) WaitForSingleObject(g_hotThread, INFINITE);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static LONG WINAPI HostUnhandledFilter(EXCEPTION_POINTERS* ep)
+{
+    LONG depth = InterlockedIncrement(&g_filterDepth);
     if (g_host)
     {
         ualtest::Record r;
         r["ev"] = "host_filter_called";
+        r["tid"] = std::to_string(GetCurrentThreadId());
+        r["code"] = std::to_string(ep->ExceptionRecord->ExceptionCode);
+        r["depth"] = std::to_string(depth);
         g_host->Emit(r);
+    }
+    if (depth > 1 && (g_filterMode.starts_with(L"unload") || g_filterMode == L"nested"))
+    {
+        // the second exception reaches the game's handler too
+        if (g_secondFilterCall) SetEvent(g_secondFilterCall);
+        if (g_filterMode == L"unloadexit") ExitProcess(9);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (g_filterMode.starts_with(L"unload") || g_filterMode == L"nested" || g_filterMode == L"faulty")
+    {
+        g_secondFilterCall = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        return SecondExceptionFilter();
     }
     if (g_filterMode == L"continue") return EXCEPTION_CONTINUE_EXECUTION;
     if (g_filterMode == L"handle") return EXCEPTION_EXECUTE_HANDLER;
@@ -684,7 +755,7 @@ int wmain(int argc, wchar_t** argv)
             // a continuable exception only the unhandled-exception filter deals with, like DRM code does
             h.Emit(Base("raise", L""));
             SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
-            RaiseException(0xE0001234, 0, 0, nullptr);
+            RaiseException(0xE0001234, arg == L"noncontinuable" ? EXCEPTION_NONCONTINUABLE : 0, 0, nullptr);
             h.Emit(Base("resumed", L""));
         }
         else if (verb == L"crash")
@@ -712,6 +783,18 @@ int wmain(int argc, wchar_t** argv)
             g_crashOnLoadOf = arg;
             if (reg && reg(0, CrashOnDllLoad, nullptr, &cookie) >= 0) LoadLibraryW(arg.c_str());
             h.Emit(Base("notcrashed", arg));
+        }
+        else if (verb == L"hotloop")
+        {
+            auto r = Base("hotloop", arg);
+            g_hotPlugin = LoadLibraryW(arg.c_str());
+            void* fn = g_hotPlugin ? (void*)GetProcAddress(g_hotPlugin, "timeGetTime") : nullptr;
+            DWORD tid = 0;
+            if (fn) g_hotThread = CreateThread(nullptr, 0, HotLoop, fn, 0, &tid);
+            r["ok"] = g_hotThread ? "1" : "0";
+            r["tid"] = std::to_string(tid);
+            r["main"] = std::to_string(GetCurrentThreadId());
+            h.Emit(r);
         }
         else if (verb == L"crashthread")
         {

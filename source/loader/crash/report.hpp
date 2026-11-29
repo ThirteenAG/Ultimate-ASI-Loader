@@ -87,13 +87,24 @@ namespace crashdump::detail
         int maxReports = 10;
     };
 
+    // An exception that happened while the game's crash handler was handling the crash: on another thread (code
+    // of a plugin the handler unloaded) or in the handler itself.
+    struct SecondException
+    {
+        DWORD threadId = 0;
+        bool inHandler = false; // the handler itself faulted
+        EXCEPTION_RECORD record{};
+    };
+
     struct CrashInfo
     {
         EXCEPTION_POINTERS* ep = nullptr;
         DWORD threadId = 0;
         SYSTEMTIME localTime{};
-        // the crashed thread holds the loader's locks (DllMain, TLS callback, DLL load notification): nothing may load a DLL
+        // a thread involved in the crash holds the loader's locks (DllMain, TLS callback, DLL load notification): nothing may load a DLL
         bool insideLoader = false;
+        bool crashedInLoader = false; // the crash itself happened there
+        const SecondException* second = nullptr;
     };
 
     void WriteLog(Writer& w, const Environment& env, const CrashInfo& crash);
