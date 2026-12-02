@@ -1,4 +1,5 @@
 #include "plugins.hpp"
+#include "diagnose.hpp"
 #include "../core/log.hpp"
 #include "../core/loader.hpp"
 #include "../core/paths.hpp"
@@ -40,6 +41,24 @@ namespace ual::plugins
             return names;
         }
 
+        // Plugins of the other architecture are skipped silently, and so are those whose DllMain returned FALSE,
+        // unless a DLL it loaded is missing.
+        void ReportLoadFailure(const std::wstring& path, const std::wstring& dir, DWORD error, const std::vector<FailedLoad>& failures)
+        {
+            LoadReport report = ExplainLoadFailure(path, error, failures, SearchPaths::ForPlugin(dir));
+            if (!report.show) return;
+            log::EnsureOpen(Self().dir + Self().stem + L".log");
+            for (size_t start = 0, end; start < report.details.size(); start = end + 1)
+            {
+                end = report.details.find(L'\n', start);
+                if (end == std::wstring::npos) end = report.details.size();
+                std::wstring line = report.details.substr(start, end - start);
+                if (!line.empty() && line.back() == L'\r') line.pop_back();
+                UAL_LOG("plugin load error: %s", WideToUtf8(line).c_str());
+            }
+            ui::ShowError(report.header, report.content, report.actions);
+        }
+
         void LoadAsiFiles(const std::wstring& dir)
         {
             for (const auto& name : AsiFiles(dir))
@@ -58,8 +77,15 @@ namespace ual::plugins
                     continue;
                 }
                 SetCurrentDirectoryW(dir.c_str());            // plugins expect their own folder
-                HMODULE m = LoadLibraryW(path.c_str());
-                DWORD error = m ? 0 : GetLastError();
+                HMODULE m;
+                DWORD error;
+                std::vector<FailedLoad> failures; // DLLs the plugin couldn't load while it started
+                {
+                    LoadWatch watch;
+                    m = LoadLibraryW(path.c_str());
+                    error = m ? 0 : GetLastError();
+                    if (!m) failures = watch.Failures();
+                }
                 SetCurrentDirectoryW(dir.c_str()); // the plugin may have changed it
                 UAL_LOG("plugin %ls: %s%s", path.c_str(), m ? "loaded" : "error ", m ? "" : std::to_string(error).c_str());
                 if (m)
@@ -67,8 +93,8 @@ namespace ual::plugins
                     g_initialized.insert(m);
                     CallInitializeASI(m);
                 }
-                else if (error != ERROR_DLL_INIT_FAILED && error != ERROR_BAD_EXE_FORMAT) // DllMain returned FALSE / other architecture
-                    ui::ShowPluginLoadError(name, error);
+                else
+                    ReportLoadFailure(path, dir, error, failures);
             }
         }
 
@@ -187,7 +213,9 @@ namespace ual::plugins
                 UAL_LOG("extra plugin %ls: %s%s", extra.c_str(), m ? "loaded" : "error ", m ? "" : std::to_string(error).c_str());
                 if (m && g_initialized.insert(m).second) CallInitializeASI(m);
             }
+            LoadWatch::Enable();
             ForEachPluginFolder(extraFolders, LoadFolder);
+            LoadWatch::Disable();
         }
         cxx::StartHotReload(); // now that every snippet folder is known
         SetCurrentDirectoryW(previousDir.c_str());

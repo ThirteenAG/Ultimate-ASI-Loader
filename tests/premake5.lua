@@ -116,9 +116,12 @@ host_project("ual_host")
 -- protection stub layouts, entry point and import directory in a section after .text
 --   ual_host_stub.exe          Origin style: loads the loader at run time
 --   ual_host_stub_dinput8.exe  Denuvo style: imports the loader (dinput8.dll)
-for _, v in ipairs { { "ual_host_stub" }, { "ual_host_stub_dinput8", "UAL_HOST_PROXY_dinput8", "dinput8" } } do
+--   ual_host_bind_dinput8.exe  Steam DRM (.bind entry) in front of a protector owning the import directory (Enigma)
+for _, v in ipairs { { "ual_host_stub" }, { "ual_host_stub_dinput8", "UAL_HOST_PROXY_dinput8", "dinput8" },
+                     { "ual_host_bind_dinput8", "UAL_HOST_PROXY_dinput8", "dinput8", "UAL_HOST_BIND_ENTRY" } } do
    host_project(v[1], v[2], v[3])
       files { root .. "/tests/host/stub_entry.cpp" }
+      if v[4] then defines { v[4] } end
       entrypoint "StubEntry"
       linkoptions { "/SECTION:.rdata,ER" }
 end

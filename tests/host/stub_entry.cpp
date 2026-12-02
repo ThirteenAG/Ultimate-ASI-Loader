@@ -1,6 +1,8 @@
 // ual_host_stub.exe imitates an Origin/EA protection stub. The entry point and import directory
 // share a section after the code, and the loader is loaded at run time via "load:<dll>".
 // The entry is a const jump to the host's entry (HostEntry, then the CRT) so it lands in .rdata, which the project makes executable.
+// With UAL_HOST_BIND_ENTRY (ual_host_bind_dinput8.exe) the entry is in a .bind section instead, like Steam DRM in front of a
+// protector that keeps the import directory and its own code in .rdata (Enigma Protector).
 #include <cstdint>
 
 extern "C" int HostEntry();
@@ -17,10 +19,17 @@ struct StubCode
 };
 #pragma pack(pop)
 
-#ifdef _WIN64
-extern "C" const StubCode StubEntry = { { 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 }, HostEntry };
+#ifdef UAL_HOST_BIND_ENTRY
+#pragma section(".bind", read, execute)
+#define UAL_STUB_ENTRY_SECTION __declspec(allocate(".bind"))
 #else
-extern "C" const StubCode StubEntry = { { 0xE8, 0x00, 0x00, 0x00, 0x00, 0x58, 0xFF, 0x60, 0x04 }, HostEntry };
+#define UAL_STUB_ENTRY_SECTION
+#endif
+
+#ifdef _WIN64
+extern "C" UAL_STUB_ENTRY_SECTION const StubCode StubEntry = { { 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 }, HostEntry };
+#else
+extern "C" UAL_STUB_ENTRY_SECTION const StubCode StubEntry = { { 0xE8, 0x00, 0x00, 0x00, 0x00, 0x58, 0xFF, 0x60, 0x04 }, HostEntry };
 #endif
 
 // Calls fn(0) from the stub section, like a stub before it unpacks the game. No relocations needed.

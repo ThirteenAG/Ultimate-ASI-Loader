@@ -37,6 +37,8 @@ namespace ual::ui::modern
         constexpr float kFooterHeight = 52.0f;
         constexpr float kButtonWidth = 128.0f;
         constexpr float kButtonHeight = 34.0f;
+        constexpr float kActionHeight = 32.0f; // error dialog buttons below the text
+        constexpr float kActionGap = 8.0f;
         constexpr float kHoverMs = 120.0f;
 
         // loader lock / system
@@ -236,6 +238,7 @@ namespace ual::ui::modern
             std::wstring instruction;
             RichText content;
             bool error = false;              // error dialog: Continue button, no choices
+            std::vector<ErrorAction> actions; // error dialog: buttons below the text
             std::vector<Choice> choices;
             bool countdown = false;
 
@@ -273,6 +276,7 @@ namespace ual::ui::modern
                 ContentLink,
                 FooterLink,
                 Button,
+                Action,
             };
             struct Hit
             {
@@ -295,6 +299,14 @@ namespace ual::ui::modern
                 float hot = 0;             // hover, animated 0..1
             };
 
+            struct ActionButton
+            {
+                ComPtr<IDWriteTextLayout> label;
+                float width = 0;            // fits the label
+                float x = 0, y = 0, w = 0;  // w: no wider than the window allows
+                float hot = 0;
+            };
+
             Factories& f_;
             Theme theme_ = Theme::Make();
             HWND hwnd_ = nullptr;
@@ -306,16 +318,18 @@ namespace ual::ui::modern
             ComPtr<IDWriteTextLayout> lInstruction_, lContent_, lFooter_, lButton_, lGlyphInfo_, lGlyphError_, lTitle_;
             RichText footer_;
             std::vector<Row> rows_;
+            std::vector<ActionButton> actionButtons_;
             HICON taskbarIcon_ = nullptr, smallIcon_ = nullptr;
             std::vector<HWND> automation_; // hidden children: [0] instruction, [1] content, [2] footer, then choices / button
 
             // layout, in DIPs. The window starts at kWidth and the content's height; once shown, the layout follows its size.
             float width_ = kWidth, rowWidth_ = 0, minHeight_ = 0;
             float height_ = 0, headerTextX_ = 0, instructionTop_ = 0, contentTop_ = 0, listTop_ = 0, listHeight_ = 0, listContent_ = 0, barTop_ = 0, footerTop_ = 0;
+            float actionsHeight_ = 0;
             float scroll_ = 0;
 
             Hit hover_, pressed_;
-            int focus_ = 0;            // row
+            int focus_ = 0;            // row; in an error dialog the button: an action, or actions.size() for Continue
             bool keyboard_ = false;    // show the focus ring after keyboard use
             bool stopped_ = false;     // countdown
             bool done_ = false;
@@ -387,6 +401,9 @@ namespace ual::ui::modern
                 lGlyphInfo_ = Layout(L"i", fGlyph_.Get(), 16);
                 lGlyphError_ = Layout(L"!", fGlyph_.Get(), 16);
                 rows_.resize(choices.size());
+                actionButtons_.resize(actions.size());
+                for (size_t i = 0; i < actions.size(); ++i) SetActionLabel(i, actions[i].caption);
+                if (error) focus_ = (int)actions.size();
 
                 // the smallest window keeps the header, one choice and the footer whole
                 Relayout(kMinWidth, 0.0f, false);
@@ -406,6 +423,30 @@ namespace ual::ui::modern
                 lFooter_ = Layout(footer_.text, fFooter_.Get(), width_ - 2 * kPad - 28.0f);
                 UnderlineLinks(lFooter_.Get(), footer_);
                 if (automation_.size() > 2) SetWindowTextW(automation_[2], footer_.text.c_str());
+            }
+
+            void SetActionLabel(size_t i, const std::wstring& text)
+            {
+                auto& b = actionButtons_[i];
+                b.label = Layout(text, fButton_.Get(), 10000);
+                if (b.width == 0) b.width = TextWidth(b.label.Get()) + 32.0f; // keeps its size when the label changes
+                b.label->SetMaxWidth(b.w ? b.w : b.width);
+                b.label->SetMaxHeight(kActionHeight);
+            }
+
+            // left to right below the text, wrapping
+            void LayoutActions(float top)
+            {
+                float left = headerTextX_, right = width_ - kPad, x = left, y = top;
+                for (auto& b : actionButtons_)
+                {
+                    b.w = (std::min)(b.width, right - left);
+                    if (x > left && x + b.w > right) x = left, y += kActionHeight + kActionGap;
+                    b.x = x, b.y = y;
+                    b.label->SetMaxWidth(b.w);
+                    x += b.w + kActionGap;
+                }
+                actionsHeight_ = actionButtons_.empty() ? 0.0f : y + kActionHeight - top;
             }
 
             // caption with the pills on its right if both fit on one line, else the pills wrap below the path
@@ -498,7 +539,13 @@ namespace ual::ui::modern
                 if (rows_.empty())
                 {
                     listHeight_ = 0;
-                    footerTop_ = fit ? listTop_ - 4.0f : (std::max)(listTop_ - 4.0f, height - kFooterHeight);
+                    float bottom = listTop_;
+                    if (!actionButtons_.empty())
+                    {
+                        LayoutActions(listTop_ - 6.0f);
+                        bottom += actionsHeight_ + 14.0f;
+                    }
+                    footerTop_ = fit ? bottom - 4.0f : (std::max)(bottom - 4.0f, height - kFooterHeight);
                 }
                 else
                 {
@@ -644,6 +691,7 @@ namespace ual::ui::modern
                 add(footer_.text, 3);
                 for (size_t i = 0; i < choices.size(); ++i) add(L"&" + ChoiceCaptionText(choices[i]) + L"\n" + ChoiceDetailText(choices[i]), kFirstButton + (int)i);
                 if (error) add(L"Continue", kFirstButton);
+                for (size_t i = 0; i < actions.size(); ++i) add(actions[i].caption, kFirstButton + 1 + (int)i);
             }
 
             // the initial size at the window's actual DPI
@@ -759,6 +807,7 @@ namespace ual::ui::modern
                 float top = footerTop_ + (kFooterHeight - kButtonHeight) / 2;
                 return D2D1::RectF(width_ - kPad - kButtonWidth, top, width_ - kPad, top + kButtonHeight);
             }
+            D2D1_RECT_F ActionRect(const ActionButton& b) const { return D2D1::RectF(b.x, b.y, b.x + b.w, b.y + kActionHeight); }
             D2D1_POINT_2F FooterTextOrigin() const { return D2D1::Point2F(kPad + 28.0f, footerTop_ + (kFooterHeight - TextHeight(lFooter_.Get())) / 2); }
 
             static bool Inside(const D2D1_RECT_F& r, D2D1_POINT_2F p) { return p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom; }
@@ -786,6 +835,8 @@ namespace ual::ui::modern
                         if (Inside(RowRect(rows_[i]), p)) return { Part::Row, (int)i };
                 if (int l = LinkAt(lContent_.Get(), content, D2D1::Point2F(headerTextX_, contentTop_), p); l >= 0) return { Part::ContentLink, l };
                 if (error && Inside(ButtonRect(), p)) return { Part::Button };
+                for (size_t i = 0; i < actionButtons_.size(); ++i)
+                    if (Inside(ActionRect(actionButtons_[i]), p)) return { Part::Action, (int)i };
                 if (!error)
                     if (int l = LinkAt(lFooter_.Get(), footer_, FooterTextOrigin(), p); l >= 0) return { Part::FooterLink, l };
                 return {};
@@ -906,6 +957,18 @@ namespace ual::ui::modern
                 Text(lInstruction_.Get(), headerTextX_, instructionTop_, theme_.text);
                 TextWithLinks(lContent_.Get(), content, headerTextX_, contentTop_, theme_.textDim, theme_.link);
 
+                // actions
+                for (size_t i = 0; i < actionButtons_.size(); ++i)
+                {
+                    const auto& b = actionButtons_[i];
+                    auto rc = ActionRect(b);
+                    bool down = pressed_.part == Part::Action && pressed_.index == (int)i && hover_ == pressed_;
+                    FillRounded(rc, 6, Mix(Mix(theme_.surface, theme_.surfaceHot, b.hot), theme_.accent, down ? 0.10f : 0.0f));
+                    StrokeRounded(rc, 6, Mix(theme_.border, theme_.accent, b.hot * 0.6f), 1.0f);
+                    if (keyboard_ && focus_ == (int)i) StrokeRounded(Inflate(rc, 2), 8, theme_.text, 2.0f);
+                    Text(b.label.Get(), rc.left, rc.top, theme_.text);
+                }
+
                 // choices
                 if (!rows_.empty())
                 {
@@ -964,7 +1027,7 @@ namespace ual::ui::modern
                 {
                     auto b = ButtonRect();
                     FillRounded(b, 6, Mix(theme_.accent, theme_.accentHot, hotButton_));
-                    if (keyboard_) StrokeRounded(Inflate(b, 2), 8, theme_.text, 2.0f);
+                    if (keyboard_ && focus_ == (int)actions.size()) StrokeRounded(Inflate(b, 2), 8, theme_.text, 2.0f);
                     Text(lButton_.Get(), b.left, b.top, theme_.accentText);
                 }
                 else
@@ -1024,6 +1087,7 @@ namespace ual::ui::modern
                 approach(hotMaximize_, hover_.part == Part::Maximize);
                 approach(hotClose_, hover_.part == Part::Close);
                 approach(hotButton_, hover_.part == Part::Button);
+                for (size_t i = 0; i < actionButtons_.size(); ++i) approach(actionButtons_[i].hot, hover_.part == Part::Action && hover_.index == (int)i);
                 approach(hotFooterLink_, hover_.part == Part::FooterLink);
                 return moving;
             }
@@ -1063,12 +1127,20 @@ namespace ual::ui::modern
                 if (h == hover_) return;
                 hover_ = h;
                 StartAnimation();
-                SetCursor(LoadCursorW(nullptr, (h.part == Part::ContentLink || h.part == Part::FooterLink || h.part == Part::Row || h.part == Part::Button)
-                                                   ? IDC_HAND
-                                                   : IDC_ARROW));
+                SetCursor(LoadCursorW(nullptr, Clickable(h.part) ? IDC_HAND : IDC_ARROW));
             }
 
+            static bool Clickable(Part p) { return p == Part::ContentLink || p == Part::FooterLink || p == Part::Row || p == Part::Button || p == Part::Action; }
+
             // input
+
+            void RunActionButton(int i)
+            {
+                if (i < 0 || i >= (int)actions.size()) return;
+                RunAction(hwnd_, actions[i]);
+                if (actions[i].kind == ErrorAction::Kind::CopyText) SetActionLabel(i, L"Copied");
+                Invalidate();
+            }
 
             void Activate(Hit h)
             {
@@ -1079,6 +1151,7 @@ namespace ual::ui::modern
                 case Part::Maximize: ShowWindow(hwnd_, IsZoomed(hwnd_) ? SW_RESTORE : SW_MAXIMIZE); break;
                 case Part::Row: Finish(h.index); break;
                 case Part::Button: Finish(0); break;
+                case Part::Action: RunActionButton(h.index); break;
                 case Part::ContentLink: OpenUrl(hwnd_, content.links[h.index].url.c_str()); break;
                 case Part::FooterLink: OpenUrl(hwnd_, footer_.links[h.index].url.c_str()); break;
                 default: break;
@@ -1094,9 +1167,32 @@ namespace ual::ui::modern
                 ClampScroll();
             }
 
+            // Tab and the arrow keys move between the buttons, Enter and Space press the focused one
+            void ErrorKey(WPARAM key)
+            {
+                int count = (int)actions.size() + 1;
+                switch (key)
+                {
+                    case VK_ESCAPE: Finish(0); return;
+                    case VK_RETURN:
+                    case VK_SPACE:
+                        if (focus_ < (int)actions.size()) RunActionButton(focus_);
+                        else Finish(0);
+                        return;
+                    case VK_LEFT:
+                    case VK_UP: focus_ = (focus_ + count - 1) % count; break;
+                    case VK_RIGHT:
+                    case VK_DOWN:
+                    case VK_TAB: focus_ = (focus_ + (key == VK_TAB && GetKeyState(VK_SHIFT) < 0 ? count - 1 : 1)) % count; break;
+                    default: return;
+                }
+                Invalidate();
+            }
+
             void Key(WPARAM key)
             {
                 keyboard_ = true;
+                if (error) return ErrorKey(key);
                 int count = (int)rows_.size();
                 switch (key)
                 {
@@ -1198,7 +1294,7 @@ namespace ual::ui::modern
                     if (LOWORD(lp) == HTCLIENT)
                     {
                         auto p = d->hover_.part;
-                        SetCursor(LoadCursorW(nullptr, (p == Part::ContentLink || p == Part::FooterLink || p == Part::Row || p == Part::Button) ? IDC_HAND : IDC_ARROW));
+                        SetCursor(LoadCursorW(nullptr, Clickable(p) ? IDC_HAND : IDC_ARROW));
                         return TRUE;
                     }
                     break;
@@ -1242,7 +1338,8 @@ namespace ual::ui::modern
                 case TDM_CLICK_BUTTON: // automation, same ids as the task dialog
                 {
                     int id = (int)wp;
-                    if (d->error) d->Finish(0);
+                    if (d->error && id > kFirstButton && id <= kFirstButton + (int)d->actions.size()) d->RunActionButton(id - kFirstButton - 1);
+                    else if (d->error) d->Finish(0);
                     else if (id >= kFirstButton && id < kFirstButton + (int)d->choices.size()) d->Finish(id - kFirstButton);
                     return 0;
                 }
@@ -1262,11 +1359,12 @@ namespace ual::ui::modern
         }
     }
 
-    bool ShowError(const std::wstring& header, const std::wstring& content)
+    bool ShowError(const std::wstring& header, const std::wstring& content, const std::vector<ErrorAction>& actions)
     {
         if (!Usable()) return false;
         Dialog d(*GetFactories());
         d.error = true;
+        d.actions = actions;
         d.instruction = header;
         d.content = RichText::Parse(content);
         return d.Run();

@@ -45,6 +45,8 @@ namespace ual::startup
         Range g_exe;
         Range g_entry; // entry point section, if it isn't the first code section
         Range g_bind;  // Steam's .bind section
+        Range g_code;  // first code section, when only calls from it count (g_codeOnly)
+        bool g_codeOnly = false;
 
         // First executable section. Old exes running with DEP off may mark none executable (Max Payne has only
         // read/write data sections), so fall back to the first section with code, then the first section.
@@ -97,6 +99,21 @@ namespace ual::startup
                 UAL_LOG("entry point in section %.8s, the first code section is %.8s: calls from %.8s are ignored", (const char*)entrySection->Name,
                         firstCode ? (const char*)firstCode->Name : "-", (const char*)entrySection->Name);
             }
+            // The entry point stub (Steam DRM) hands over to a protector whose import directory sits in an executable
+            // section of its own (Enigma Protector). The protector runs from several sections, decrypts the game into
+            // the first code section and then checks its integrity: a plugin patching the game before that check
+            // fails it. Only calls from the game's code count.
+            const IMAGE_SECTION_HEADER* importSection = nullptr;
+            for (WORD i = 0; i < exe.nt->FileHeader.NumberOfSections; ++i)
+                if (imports.VirtualAddress && inSection(sec[i], imports.VirtualAddress)) importSection = &sec[i];
+            if (!g_entry.end && firstCode && entrySection && entrySection != firstCode && importSection && importSection != firstCode &&
+                importSection != entrySection && (importSection->Characteristics & IMAGE_SCN_MEM_EXECUTE))
+            {
+                g_code = { exe.base + firstCode->VirtualAddress, exe.base + firstCode->VirtualAddress + (std::max)(firstCode->Misc.VirtualSize, firstCode->SizeOfRawData) };
+                g_codeOnly = true;
+                UAL_LOG("import directory in the executable section %.8s: only calls from the first code section %.8s count", (const char*)importSection->Name,
+                        (const char*)firstCode->Name);
+            }
             if (g_bind.end) UAL_LOG("Steam DRM section .bind: calls from it are ignored");
         }
 
@@ -121,6 +138,7 @@ namespace ual::startup
             if (LoaderLockHeldByThisThread()) return "loader lock held (DllMain / TLS callback)";
             if (g_entry.Contains(returnAddress)) return "from the entry point section";
             if (g_bind.Contains(returnAddress)) return "from .bind";
+            if (g_codeOnly && g_exe.Contains(returnAddress) && !g_code.Contains(returnAddress)) return "from the protector, outside the first code section";
 
             // LoadFromAPI=[module.]function restricts loading to that call, from that module
             const auto& fromApi = GetSettings().loadFromAPI;
@@ -593,7 +611,7 @@ namespace ual::startup
         {
             // The patched slots of a packed exe belong to its stub, which rebuilds the real import table after
             // unpacking, so the unpacked code never reaches the wrappers. Inline hooks catch its first call.
-            if (g_entry.end) InstallInlineHooks(true);
+            if (g_entry.end || g_codeOnly) InstallInlineHooks(true);
             return true;
         }
         UAL_LOG("the executable imports none of the entry point functions");

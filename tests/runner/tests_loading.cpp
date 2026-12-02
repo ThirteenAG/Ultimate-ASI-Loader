@@ -325,7 +325,8 @@ ARCH_TEST("a plugin with a missing dependency shows an error dialog and loading 
         CHECK(d.title == L"ASI Loader");
         CHECK_MSG(d.Contains(L"Unable to load a_missingdep.asi"), ut::narrow(d.AllText()));
         CHECK_MSG(d.Contains(L"126"), "the dialog shows the Win32 error code");
-        CHECK_MSG(d.Contains(L"Dependencies"), "ERROR_MOD_NOT_FOUND explains how to find the missing dependency");
+        CHECK_MSG(d.Contains(L"ual_missing_dependency.dll is missing"), "ERROR_MOD_NOT_FOUND names the missing DLL: " + ut::narrow(d.AllText()));
+        CHECK_MSG(d.Contains(L"Copy details"), ut::narrow(d.AllText()));
         CHECK_EQ(r.Inits("z_good.asi"), 1);
     }
 }
@@ -1420,6 +1421,28 @@ ARCH_TEST("calls from the entry point section of an executable that imports the 
     CHECK_MSG(snaps[0]->get("probes").empty(), "Sleep from the entry point section loaded the plugins: " + snaps[0]->get("probes"));
     CHECK_EQ(snaps[1]->get("probes"), std::string("probe.asi:1"));
     CHECK_EQ(r.First("probe", "init")->get("loaderlock"), std::string("0"));
+}
+
+// Steam DRM (.bind entry) in front of a protector that keeps the import directory and its own code in another
+// executable section (Resident Evil 5: Enigma Protector). Plugins loaded from the protector's calls patched the game
+// before the protector's integrity check. Only calls from the first code section start loading.
+ARCH_TEST("calls from a protector behind Steam DRM, outside the first code section, do not start loading", "[loading][drm]")
+{
+    Sandbox sb(arch);
+    sb.Loader(L"dinput8.dll");
+    sb.Host(L"bind_dinput8");
+    sb.Probe(L"scripts/probe.asi");
+    sb.Write(L"dinput8.ini", "[GlobalSets]\nLoadFromAPI=Sleep\nDebugLog=1\n");
+    auto r = sb.Run({ L"stubcall", L"snapshot", L"trigger:Sleep", L"snapshot" });
+    REQUIRE_HOST_OK(r);
+    REQUIRE_EQ(r.Action("stubcall", "")->get("available"), std::string("1"));
+    auto snaps = r.Events("host", "snapshot");
+    REQUIRE_EQ(snaps.size(), (size_t)2);
+    CHECK_MSG(snaps[0]->get("probes").empty(), "Sleep from the protector's section loaded the plugins: " + snaps[0]->get("probes"));
+    CHECK_EQ(snaps[1]->get("probes"), std::string("probe.asi:1"));
+    CHECK_EQ(r.First("probe", "init")->get("loaderlock"), std::string("0"));
+    std::string log = sb.Read(L"dinput8.log");
+    CHECK_MSG(log.find("only calls from the first code section") != std::string::npos, "the layout was not recognized:\n" + log);
 }
 
 // with no executable section, .text was taken for a protection stub and the game's

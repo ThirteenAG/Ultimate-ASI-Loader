@@ -6,10 +6,23 @@
 
 namespace ual::ui
 {
-    void ShowPluginLoadError(const std::wstring& fileName, unsigned long error);
+    // A button next to Continue that leaves the dialog open.
+    struct ErrorAction
+    {
+        enum class Kind
+        {
+            OpenUrl,  // in the browser
+            ShowFile, // Explorer with the file selected
+            CopyText, // to the clipboard
+        };
+        Kind kind;
+        std::wstring caption;
+        std::wstring target; // the URL, the file or the text
+    };
 
     // content may contain <a href="...">links</a>. Under the loader lock it is shown later from its own thread.
-    void ShowError(const std::wstring& header, const std::wstring& content);
+    // Message boxes have no room for actions: URLs are added to the text there.
+    void ShowError(const std::wstring& header, const std::wstring& content, const std::vector<ErrorAction>& actions = {});
 
     struct Choice
     {
