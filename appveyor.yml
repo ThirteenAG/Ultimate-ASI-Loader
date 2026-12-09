@@ -5,26 +5,38 @@ configuration: Release
 install:
 - cmd: >-
     git submodule update --init --recursive
-
-    premake5.exe vs2022 --with-version=%APPVEYOR_BUILD_VERSION%
 build_script:
-- cmd: >-
-    msbuild build/Ultimate-ASI-Loader.sln /m /p:Configuration=Release;Platform=x64 /v:minimal
-
-    msbuild build/Ultimate-ASI-Loader.sln /m /p:Configuration=Release;Platform=Win32 /v:minimal
+- ps: |
+    $parts = $env:APPVEYOR_BUILD_VERSION.Split('.')
+    if ($parts.Count -lt 3 -or $parts.Count -gt 4 -or ($parts | Where-Object { $_ -notmatch '^\d+$' })) {
+      throw "Unexpected AppVeyor version: $env:APPVEYOR_BUILD_VERSION"
+    }
+    $revision = if ($parts.Count -eq 4) { $parts[3] } else { "0" }
+    $versionArgs = @(
+      "/p:UALVersionMajor=$($parts[0])",
+      "/p:UALVersionMinor=$($parts[1])",
+      "/p:UALVersionBuild=$($parts[2])",
+      "/p:UALVersionRevision=$revision",
+      "/p:UALGitSha1=$env:APPVEYOR_REPO_COMMIT"
+    )
+    msbuild Ultimate-ASI-Loader.sln /m /p:Configuration=Release /p:Platform=x64 @versionArgs /v:minimal
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    msbuild Ultimate-ASI-Loader.sln /m /p:Configuration=Release /p:Platform=Win32 @versionArgs /v:minimal
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 test_script:
-- cmd: >-
-    bin\Win32\Release\tests\ual_unit_tests.exe
-
-    bin\x64\Release\tests\ual_unit_tests.exe
-
-    bin\Win32\Release\tests\ual_wndmode_tests.exe
-
-    bin\x64\Release\tests\ual_tests.exe
-
-    bin\Win32\Release\tests\ual_cxxsnippets_tests.exe
-
-    bin\x64\Release\tests\ual_cxxsnippets_tests.exe
+- ps: |
+    $tests = @(
+      ".\bin\Win32\Release\tests\ual_unit_tests.exe",
+      ".\bin\x64\Release\tests\ual_unit_tests.exe",
+      ".\bin\Win32\Release\tests\ual_wndmode_tests.exe",
+      ".\bin\x64\Release\tests\ual_tests.exe",
+      ".\bin\Win32\Release\tests\ual_cxxsnippets_tests.exe",
+      ".\bin\x64\Release\tests\ual_cxxsnippets_tests.exe"
+    )
+    foreach ($test in $tests) {
+      & $test
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
 after_test:
 - pwsh: ./tools/package.ps1
 artifacts:
@@ -52,14 +64,3 @@ artifacts:
   name: FrameLimiter-x64.zip
 - path: dist\plugins\VirtualFileServer-x64.zip
   name: VirtualFileServer-x64.zip
-deploy:
-- provider: GitHub
-  tag: demo-plugins
-  release: Ultimate ASI Loader Demo Plugins
-  description: Demo plugins to test or extend Ultimate ASI Loader's functionality.
-  auth_token:
-    secure: ugbti+bXX/7zqu39OyiPxgRPd2pQn2FEV/12ABees2fHfpZob0tWXzqD/zSYmibJ
-  artifact: ExeUnprotect-Win32.zip, MessageBox-Win32.zip, MessageBox-x64.zip, PluginTemplate-Win32.zip, PluginTemplate-x64.zip, VirtualFiles-Win32.zip, VirtualFiles-x64.zip, FrameLimiter-Win32.zip, FrameLimiter-x64.zip, VirtualFileServer-x64.zip
-  force_update: true
-  on:
-    branch: master

@@ -1,3 +1,4 @@
+# Native MSBuild CI workflow.
 name: GitHub Actions Build
 
 on:
@@ -43,7 +44,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: windows-2025-vs2026
+    runs-on: windows-2022
 
     steps:
       - name: Checkout Repository
@@ -62,14 +63,30 @@ jobs:
           incrementPerCommit: false
           github_token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Configure build
-        run: ./premake5 vs2026 --with-version=${{ steps.versioning.outputs.version }}
-
-      - name: Build
+      - name: Set resource version metadata
+        shell: pwsh
+        env:
+          UAL_VERSION: ${{ steps.versioning.outputs.version }}
+          UAL_GIT_SHA1: ${{ github.sha }}
         run: |
-          msbuild -m build/Ultimate-ASI-Loader.slnx /property:Configuration=Release /property:Platform=x64
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          msbuild -m build/Ultimate-ASI-Loader.slnx /property:Configuration=Release /property:Platform=Win32
+          $version = $env:UAL_VERSION -replace '^v', ''
+          $version = $version -replace '[+-].*$', ''
+          $parts = $version.Split('.')
+          if ($parts.Count -lt 3 -or $parts.Count -gt 4 -or ($parts | Where-Object { $_ -notmatch '^\d+$' })) {
+            throw "Unexpected semantic version: $env:UAL_VERSION"
+          }
+          "UALVersionMajor=$($parts[0])" >> $env:GITHUB_ENV
+          "UALVersionMinor=$($parts[1])" >> $env:GITHUB_ENV
+          "UALVersionBuild=$($parts[2])" >> $env:GITHUB_ENV
+          $revision = if ($parts.Count -eq 4) { $parts[3] } else { "0" }
+          "UALVersionRevision=$revision" >> $env:GITHUB_ENV
+          "UALGitSha1=$env:UAL_GIT_SHA1" >> $env:GITHUB_ENV
+
+      - name: Build native MSBuild solution (x64)
+        run: msbuild -m Ultimate-ASI-Loader.sln /property:Configuration=Release /property:Platform=x64
+
+      - name: Build native MSBuild solution (Win32)
+        run: msbuild -m Ultimate-ASI-Loader.sln /property:Configuration=Release /property:Platform=Win32
 
       - name: Unit tests (Win32)
         run: ./bin/Win32/Release/tests/ual_unit_tests.exe --junit test-results/unit-Win32.xml
@@ -80,13 +97,13 @@ jobs:
       - name: Window mode compatibility tests (Win32)
         run: ./bin/Win32/Release/tests/ual_wndmode_tests.exe --junit test-results/wndmode-Win32.xml
 
-      - name: Integration tests
-        run: ./bin/x64/Release/tests/ual_tests.exe --junit test-results/integration.xml
-
       - name: .cxx snippet engine tests
         run: |
           ./bin/Win32/Release/tests/ual_cxxsnippets_tests.exe; if ($LASTEXITCODE) { exit 1 }
           ./bin/x64/Release/tests/ual_cxxsnippets_tests.exe; if ($LASTEXITCODE) { exit 1 }
+
+      - name: Integration tests (x64)
+        run: ./bin/x64/Release/tests/ual_tests.exe --junit test-results/integration-x64.xml
 
       - name: Upload test results
         if: ${{ !cancelled() }}
@@ -142,6 +159,20 @@ jobs:
               core.info(`Uploading ${name}...`)
               await client.uploadArtifact(name, [file], path.dirname(file), { retentionDays: 90, skipArchive: true })
             }
+
+      - name: Publish Demo Plugins
+        if: |
+          github.event_name == 'push' &&
+          github.ref_name == 'master' &&
+          github.repository == 'ThirteenAG/Ultimate-ASI-Loader'
+        uses: ncipollo/release-action@main
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          allowUpdates: true
+          name: Ultimate ASI Loader Demo Plugins
+          body: Demo plugins to test or extend Ultimate ASI Loader's functionality.
+          tag: demo-plugins
+          artifacts: dist/plugins/*.zip
 
       - name: Upload Release (Main)
         if: |

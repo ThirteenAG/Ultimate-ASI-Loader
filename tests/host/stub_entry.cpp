@@ -1,8 +1,8 @@
 // ual_host_stub.exe imitates an Origin/EA protection stub. The entry point and import directory
 // share a section after the code, and the loader is loaded at run time via "load:<dll>".
-// The entry is a const jump to the host's entry (HostEntry, then the CRT) so it lands in .rdata, which the project makes executable.
-// With UAL_HOST_BIND_ENTRY (ual_host_bind_dinput8.exe) the entry is in a .bind section instead, like Steam DRM in front of a
-// protector that keeps the import directory and its own code in .rdata (Enigma Protector).
+// The ordinary stub keeps its entry thunk and first API call in executable .idata.
+// With UAL_HOST_BIND_ENTRY (ual_host_bind_dinput8.exe), the entry is in .bind and the API call is in executable .rdata,
+// like Steam DRM in front of a protector with its own executable section (Enigma Protector).
 #include <cstdint>
 
 extern "C" int HostEntry();
@@ -21,9 +21,15 @@ struct StubCode
 
 #ifdef UAL_HOST_BIND_ENTRY
 #pragma section(".bind", read, execute)
+#pragma section(".rdata", read, execute)
 #define UAL_STUB_ENTRY_SECTION __declspec(allocate(".bind"))
+#define UAL_STUB_CALL_SECTION __declspec(allocate(".rdata"))
 #else
-#define UAL_STUB_ENTRY_SECTION
+// The ordinary protection-stub fixture keeps both its entry thunk and its
+// first API call in the executable import section. This avoids merging .idata.
+#pragma section(".idata", read, execute)
+#define UAL_STUB_ENTRY_SECTION __declspec(allocate(".idata"))
+#define UAL_STUB_CALL_SECTION __declspec(allocate(".idata"))
 #endif
 
 #ifdef _WIN64
@@ -35,10 +41,10 @@ extern "C" UAL_STUB_ENTRY_SECTION const StubCode StubEntry = { { 0xE8, 0x00, 0x0
 // Calls fn(0) from the stub section, like a stub before it unpacks the game. No relocations needed.
 #ifdef _WIN64
 // sub rsp,28h; mov rax,rcx; xor ecx,ecx; call rax; add rsp,28h; ret
-extern "C" const unsigned char StubCallWithZero[] = { 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xC8, 0x33, 0xC9, 0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x28, 0xC3 };
+extern "C" UAL_STUB_CALL_SECTION const unsigned char StubCallWithZero[] = { 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xC8, 0x33, 0xC9, 0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x28, 0xC3 };
 #else
 // mov eax,[esp+4]; push 0; call eax (stdcall: the callee pops the argument); ret
-extern "C" const unsigned char StubCallWithZero[] = { 0x8B, 0x44, 0x24, 0x04, 0x6A, 0x00, 0xFF, 0xD0, 0xC3 };
+extern "C" UAL_STUB_CALL_SECTION const unsigned char StubCallWithZero[] = { 0x8B, 0x44, 0x24, 0x04, 0x6A, 0x00, 0xFF, 0xD0, 0xC3 };
 #endif
 
 #include <windows.h>

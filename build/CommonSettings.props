@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project>
+  <!-- Imported after Microsoft.Cpp.props so the VC++ tool defaults cannot override these settings. -->
+  <PropertyGroup>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <LanguageStandard>stdcpplatest</LanguageStandard>
+      <RuntimeLibrary Condition="'$(Configuration)'=='Debug'">MultiThreadedDebug</RuntimeLibrary>
+      <RuntimeLibrary Condition="'$(Configuration)'=='Release'">MultiThreaded</RuntimeLibrary>
+      <WarningLevel>Level3</WarningLevel>
+      <TreatWarningAsError>false</TreatWarningAsError>
+      <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <ObjectFileName>$(IntDir)%(RecursiveDir)%(Filename).obj</ObjectFileName>
+      <PreprocessorDefinitions Condition="'$(Configuration)'=='Debug'">rsc_FileVersion_MAJOR=$(UALVersionMajor);rsc_FileVersion_MINOR=$(UALVersionMinor);rsc_FileVersion_BUILD=$(UALVersionBuild);rsc_FileVersion_REVISION=$(UALVersionRevision);rsc_FileVersion=&quot;$(UALVersionMajor).$(UALVersionMinor).$(UALVersionBuild)&quot;;rsc_ProductVersion=&quot;$(UALVersionMajor).$(UALVersionMinor).$(UALVersionBuild).$(UALVersionRevision)&quot;;rsc_GitSHA1=&quot;$(UALGitSha1)&quot;;rsc_UpdateUrl=&quot;https://github.com/ThirteenAG/Ultimate-ASI-Loader&quot;;_CRT_SECURE_NO_WARNINGS;UNICODE;_UNICODE;DEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions Condition="'$(Configuration)'=='Release'">rsc_FileVersion_MAJOR=$(UALVersionMajor);rsc_FileVersion_MINOR=$(UALVersionMinor);rsc_FileVersion_BUILD=$(UALVersionBuild);rsc_FileVersion_REVISION=$(UALVersionRevision);rsc_FileVersion=&quot;$(UALVersionMajor).$(UALVersionMinor).$(UALVersionBuild)&quot;;rsc_ProductVersion=&quot;$(UALVersionMajor).$(UALVersionMinor).$(UALVersionBuild).$(UALVersionRevision)&quot;;rsc_GitSHA1=&quot;$(UALGitSha1)&quot;;rsc_UpdateUrl=&quot;https://github.com/ThirteenAG/Ultimate-ASI-Loader&quot;;_CRT_SECURE_NO_WARNINGS;UNICODE;_UNICODE;NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+    </Link>
+  </ItemDefinitionGroup>
+</Project>

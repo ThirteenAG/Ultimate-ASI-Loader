@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project>
+  <PropertyGroup>
+    <OutDir>$(SolutionDir)bin\$(Platform)\$(Configuration)\</OutDir>
+    <IntDir>$(SolutionDir)obj\$(ProjectName)\$(Platform)\$(Configuration)\</IntDir>
+    <!-- Defaults for local builds; CI overrides these with the release version and commit. -->
+    <UALVersionMajor Condition="'$(UALVersionMajor)' == ''">8</UALVersionMajor>
+    <UALVersionMinor Condition="'$(UALVersionMinor)' == ''">0</UALVersionMinor>
+    <UALVersionBuild Condition="'$(UALVersionBuild)' == ''">0</UALVersionBuild>
+    <UALVersionRevision Condition="'$(UALVersionRevision)' == ''">0</UALVersionRevision>
+    <UALGitSha1 Condition="'$(UALGitSha1)' == ''"></UALGitSha1>
+    <UALGitShaDefine Condition="'$(UALGitSha1)' != ''">rsc_GitSHA1_HEX=$(UALGitSha1);</UALGitShaDefine>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ResourceCompile>
+      <PreprocessorDefinitions>rsc_FileVersion_MAJOR=$(UALVersionMajor);rsc_FileVersion_MINOR=$(UALVersionMinor);rsc_FileVersion_BUILD=$(UALVersionBuild);rsc_FileVersion_REVISION=$(UALVersionRevision);$(UALGitShaDefine)%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ResourceCompile>
+  </ItemDefinitionGroup>
+</Project>

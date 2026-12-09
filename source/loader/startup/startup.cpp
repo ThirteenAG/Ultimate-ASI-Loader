@@ -58,7 +58,9 @@ namespace ual::startup
             // Sections with no data on disk hold no code: .textbss of incrementally linked exes and UPX0 of
             // packed ones are executable but empty, and come before the real code section.
             auto empty = [](const IMAGE_SECTION_HEADER& s) { return s.SizeOfRawData == 0 || (s.Characteristics & IMAGE_SCN_CNT_UNINITIALIZED_DATA); };
-            for (DWORD flag : { (DWORD)IMAGE_SCN_MEM_EXECUTE, (DWORD)IMAGE_SCN_CNT_CODE })
+            // Prefer IMAGE_SCN_CNT_CODE over MEM_EXECUTE: protectors deliberately mark .rdata/.bind executable
+            // so their stubs can run there, but these sections are not the game's first code section.
+            for (DWORD flag : { (DWORD)IMAGE_SCN_CNT_CODE, (DWORD)IMAGE_SCN_MEM_EXECUTE })
             {
                 for (WORD i = 0; i < n; ++i)
                     if ((sec[i].Characteristics & flag) && !empty(sec[i]) && (!found || sec[i].VirtualAddress < found->VirtualAddress)) found = &sec[i];

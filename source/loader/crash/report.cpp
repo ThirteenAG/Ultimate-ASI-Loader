@@ -4,6 +4,7 @@
 #include <intrin.h>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <cwchar>
 #include <locale.h>
 #include <winternl.h>
@@ -1270,7 +1271,7 @@ namespace crashdump::detail
             LONG bias = -(tzi.Bias + (tz == TIME_ZONE_ID_DAYLIGHT ? tzi.DaylightBias : 0));
             const SYSTEMTIME& t = crash.localTime;
             w.Line("Time:          %04u-%02u-%02u %02u:%02u:%02u (UTC%c%02ld:%02ld)", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond,
-                   bias < 0 ? '-' : '+', labs(bias) / 60, labs(bias) % 60);
+                   bias < 0 ? '-' : '+', std::labs(bias) / 60, std::labs(bias) % 60);
 
             wchar_t path[MAX_PATH * 2];
             DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH * 2);

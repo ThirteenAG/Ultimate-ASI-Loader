@@ -63,7 +63,7 @@ function New-Zip([string]$Path, [System.Collections.IDictionary]$Entries, [switc
 $distFull = [IO.Path]::GetFullPath($dist)
 $rootFull = [IO.Path]::GetFullPath($root)
 if (-not $distFull.StartsWith($rootFull + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) -or
-    (Test-Path (Join-Path $distFull ".git")) -or (Test-Path (Join-Path $distFull "premake5.lua"))) {
+    (Test-Path (Join-Path $distFull ".git")) -or (Test-Path (Join-Path $distFull "Ultimate-ASI-Loader.sln"))) {
     throw "OutDir must be a sub folder of the repository that holds only packaging output: $distFull"
 }
 if (Test-Path $dist) { Remove-Item $dist -Recurse -Force }

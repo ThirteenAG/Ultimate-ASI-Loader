@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|Win32"><Configuration>Debug</Configuration><Platform>Win32</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|Win32"><Configuration>Release</Configuration><Platform>Win32</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Debug|x64"><Configuration>Debug</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{F1C0D8B1-58A8-4BB9-9D8A-CC00E2D80001}</ProjectGuid>
+    <Keyword>Win32Proj</Keyword><ProjectName>ual_unit_tests</ProjectName>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration"><ConfigurationType>Application</ConfigurationType><PlatformToolset>v143</PlatformToolset></PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <Import Project="$(MSBuildThisFileDirectory)CommonSettings.props" />
+  <PropertyGroup><TargetName>ual_unit_tests</TargetName><OutDir>$(SolutionDir)bin\$(Platform)\$(Configuration)\tests\</OutDir></PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <ExceptionHandling>Async</ExceptionHandling>
+      <AdditionalIncludeDirectories>$(SolutionDir)source\loader;$(SolutionDir)source\shared;$(SolutionDir)external;$(SolutionDir)external\miniz;$(SolutionDir)external\injector\minhook\include;$(SolutionDir)external\injector\include;$(SolutionDir)external\injector\safetyhook\include;$(SolutionDir)external\injector\zydis;$(SolutionDir)external\Hooking.Patterns;$(SolutionDir)tests\common;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>ISOLATION_AWARE_ENABLED=1;INJECTOR_GVM_DUMMY;INJECTOR_GVM_OWN_DETECT;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <ClCompile Condition="'$(Platform)'=='Win32'">
+      <AdditionalIncludeDirectories>$(SolutionDir)external\ogg\include;$(SolutionDir)external\vorbis\include;$(SolutionDir)external\vorbis\lib;$(SolutionDir)external\d3d8to9\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <AdditionalDependencies>cxxsnippets.lib;psapi.lib;user32.lib;ole32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories>$(SolutionDir)bin\$(Platform)\$(Configuration);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+    </Link>
+    <Link Condition="'$(Platform)'=='Win32'">
+      <AdditionalDependencies>d3d9.lib;delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalOptions>/DELAYLOAD:d3d9.dll %(AdditionalOptions)</AdditionalOptions>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="$(SolutionDir)source\loader\**\*.cpp" Exclude="$(SolutionDir)source\loader\main.cpp;$(SolutionDir)source\loader\cxx\cxxsnippets\**\*.cpp" />
+    <ClCompile Include="$(SolutionDir)source\compat\xidi\*.cpp" />
+    <ClCompile Include="$(SolutionDir)external\injector\minhook\src\**\*.c" />
+    <ClCompile Include="$(SolutionDir)external\miniz\miniz*.c" />
+    <ClCompile Include="$(SolutionDir)tests\unit\*.cpp" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(Platform)'=='Win32'">
+    <ClCompile Include="$(SolutionDir)source\compat\wndmode\*.cpp"><ObjectFileName>$(IntDir)compat\wndmode\%(Filename).obj</ObjectFileName></ClCompile>
+    <ClCompile Include="$(SolutionDir)source\compat\d3d8\*.cpp"><ObjectFileName>$(IntDir)compat\d3d8\%(Filename).obj</ObjectFileName></ClCompile>
+    <ClCompile Include="$(SolutionDir)source\compat\vorbisfile\*.cpp;$(SolutionDir)source\compat\vorbisfile\*.c"><ObjectFileName>$(IntDir)compat\vorbisfile\%(Filename).obj</ObjectFileName></ClCompile>
+    <ClCompile Include="$(SolutionDir)external\ogg\src\bitwise.c;$(SolutionDir)external\ogg\src\framing.c"><ObjectFileName>$(IntDir)compat\ogg\%(Filename).obj</ObjectFileName></ClCompile>
+    <ClCompile Include="$(SolutionDir)external\vorbis\lib\analysis.c;$(SolutionDir)external\vorbis\lib\bitrate.c;$(SolutionDir)external\vorbis\lib\block.c;$(SolutionDir)external\vorbis\lib\codebook.c;$(SolutionDir)external\vorbis\lib\envelope.c;$(SolutionDir)external\vorbis\lib\floor0.c;$(SolutionDir)external\vorbis\lib\floor1.c;$(SolutionDir)external\vorbis\lib\info.c;$(SolutionDir)external\vorbis\lib\lookup.c;$(SolutionDir)external\vorbis\lib\lpc.c;$(SolutionDir)external\vorbis\lib\lsp.c;$(SolutionDir)external\vorbis\lib\mapping0.c;$(SolutionDir)external\vorbis\lib\mdct.c;$(SolutionDir)external\vorbis\lib\psy.c;$(SolutionDir)external\vorbis\lib\registry.c;$(SolutionDir)external\vorbis\lib\res0.c;$(SolutionDir)external\vorbis\lib\sharedbook.c;$(SolutionDir)external\vorbis\lib\smallft.c;$(SolutionDir)external\vorbis\lib\synthesis.c;$(SolutionDir)external\vorbis\lib\window.c"><ObjectFileName>$(IntDir)compat\vorbis\%(Filename).obj</ObjectFileName></ClCompile>
+    <ClCompile Include="$(SolutionDir)external\d3d8to9\source\*.cpp"><ObjectFileName>$(IntDir)compat\d3d8to9\%(Filename).obj</ObjectFileName></ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="cxxsnippets.vcxproj">
+      <Project>{C3E73AB5-5A66-4C67-B2E6-CEEA44AA1202}</Project>
+      <LinkLibraryDependencies>true</LinkLibraryDependencies>
+    </ProjectReference>
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+<ItemGroup Label="ProjectConfigurations"><ProjectConfiguration Include="Debug|Win32"><Configuration>Debug</Configuration><Platform>Win32</Platform></ProjectConfiguration><ProjectConfiguration Include="Release|Win32"><Configuration>Release</Configuration><Platform>Win32</Platform></ProjectConfiguration><ProjectConfiguration Include="Debug|x64"><Configuration>Debug</Configuration><Platform>x64</Platform></ProjectConfiguration><ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration></ItemGroup>
+<PropertyGroup Label="Globals"><ProjectGuid>{E7AA3001-5C4E-4AB8-A52B-1D07F1E80001}</ProjectGuid><Keyword>Win32Proj</Keyword><ProjectName>MessageBox</ProjectName></PropertyGroup>
+<Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" /><PropertyGroup Label="Configuration"><ConfigurationType>DynamicLibrary</ConfigurationType><PlatformToolset>v143</PlatformToolset></PropertyGroup><Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+<Import Project="$(MSBuildThisFileDirectory)CommonSettings.props" />
+<PropertyGroup><TargetExt>.asi</TargetExt><TargetName Condition="'$(Platform)'=='x64'">MessageBox_x64</TargetName><TargetName Condition="'$(Platform)'=='Win32'">MessageBox</TargetName><OutDir>$(SolutionDir)bin\$(Platform)\$(Configuration)\scripts\</OutDir></PropertyGroup>
+<ItemDefinitionGroup><ClCompile><AdditionalIncludeDirectories>$(SolutionDir)source\shared;$(SolutionDir)external;$(SolutionDir)external\injector\include;$(SolutionDir)external\injector\safetyhook\include;$(SolutionDir)external\injector\zydis;$(SolutionDir)external\Hooking.Patterns;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories></ClCompile><Link><SubSystem>Windows</SubSystem><GenerateDebugInformation>true</GenerateDebugInformation></Link></ItemDefinitionGroup>
+<ItemGroup><ClCompile Include="$(SolutionDir)source\plugins\MessageBox\*.cpp" /><ResourceCompile Include="$(SolutionDir)source\shared\Versioninfo.rc" /></ItemGroup>
+
+<Target Name="CopyPluginIni" AfterTargets="Build" Condition="Exists('$(SolutionDir)source\plugins\MessageBox\MessageBox.ini')"><Copy SourceFiles="$(SolutionDir)source\plugins\MessageBox\MessageBox.ini" DestinationFolder="$(OutDir)" /></Target>
+<Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" /></Project>

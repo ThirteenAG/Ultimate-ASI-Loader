@@ -1,6 +1,6 @@
 # Ultimate ASI Loader tests
 
-Everything the tests need is **built from source** by `tests/premake5.lua`. The repository no longer contains prebuilt sample executables, DLLs or fixture files. Test fixtures (game directories, ini files, zip packages, split archives) are generated at run time in a throw-away sandbox under `%TEMP%\ual-tests`.
+Test binaries and fixtures are built from source by the native MSBuild solution, which defines the unit, integration, window-mode, proxy-host, probe-fixture and `.cxx` snippet test projects. The repository does not contain prebuilt sample executables, DLLs or fixture files. Test fixtures (game directories, ini files, zip packages, split archives) are generated at run time in a throw-away sandbox under `%TEMP%\ual-tests`.
 
 The test binaries:
 
@@ -16,9 +16,8 @@ The test binaries:
 The test projects are part of the main solution (solution folder `tests`):
 
 ```bat
-premake5 vs2026
-msbuild -m build\Ultimate-ASI-Loader.slnx -p:Configuration=Release -p:Platform=x64
-msbuild -m build\Ultimate-ASI-Loader.slnx -p:Configuration=Release -p:Platform=Win32
+msbuild -m Ultimate-ASI-Loader.sln -p:Configuration=Release -p:Platform=x64
+msbuild -m Ultimate-ASI-Loader.sln -p:Configuration=Release -p:Platform=Win32
 ```
 
 The test projects produce, in `bin\<arch>\Release\tests`:
@@ -59,12 +58,16 @@ Common options for both runners:
 
 When `GITHUB_STEP_SUMMARY` is set, a Markdown summary is appended to it.
 
+## Native MSBuild build
+
+All test projects are part of `Ultimate-ASI-Loader.sln`; there is no separate test build generator. GitHub Actions and AppVeyor invoke MSBuild directly. The validated Release CI matrix builds Win32 and x64 and runs the unit, integration, window-mode and snippet-engine suites.
+
 > **Note:** `[ui]` tests show real dialogs and click them automatically. The loader stops the folder-selection countdown when the user touches the mouse or keyboard (by design). The two countdown tests therefore SKIP when any input happened during their run. Leave the machine alone, or pass `--exclude-tags ui`.
 
 
 ## Extending
 
-- **New proxy name:** add a line to `tests/runner/proxies.hpp`. The static/dynamic loading tests and the export forwarding test are generated from that table. If a Windows SDK import library exists, also add it to `static_hosts` in `tests/premake5.lua`, and to `tests/host/host_imports.cpp`. To compare an export with the system DLL, add a branch to the `forward` scenario in `tests/host/scenarios_misc.cpp`.
+- **New proxy name:** add a line to `tests/runner/proxies.hpp`. The static/dynamic loading tests and the export forwarding test are generated from that table. If a Windows SDK import library exists, also add the corresponding host project configuration to `Ultimate-ASI-Loader.sln` and `build/ual_host_<proxy>.vcxproj`, and to `tests/host/host_imports.cpp`. To compare an export with the system DLL, add a branch to the `forward` scenario in `tests/host/scenarios_misc.cpp`.
 - **New end-to-end test:** use `ARCH_TEST("name", "[tags]")` (or `WIN32_TEST` / `X64_TEST`) in a `tests/runner/tests_*.cpp` file. Build a `Sandbox`, deploy the files the scenario needs, and call `Run()` with host actions such as `read:<path>`, `attrex:<path>`, `find:<pattern>`, `loadlib:<path>`, `vadd:<path>|<data>|<prio>`, `vpath:<orig>|<target>|<prio>`, `ovpath`, `ovfile:<path>`, `trigger:<api>` or `snapshot`. The full list is at the top of `tests/host/host_main.cpp`. Then assert on the returned records.
 - **New in-process scenario:** add `HOST_SCENARIO(name) { host.Check(cond, "what"); }` to `tests/host/scenarios_*.cpp`, and run it with the `scenario:name[|args]` action plus `REQUIRE_SCENARIO(r, "name")`. Where Win32 semantics are subtle, compare the virtual file against a real file in the same scenario, as the existing `vf_*` scenarios do.
 - **New Windows exports:** `tests_exports.cpp` fails when a system DLL exports a name the loader does not. Add the function to `source/loader/x86.def` / `x64.def` and to `source/loader/proxy/exports.inl` / `thunks.inl`. If games never import it, add it to `kKnownExportGaps` with a reason instead.
