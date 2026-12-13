@@ -397,12 +397,22 @@ namespace crashdump
                                                     : common | MiniDumpWithDataSegs | MiniDumpWithIndirectlyReferencedMemory | MiniDumpIgnoreInaccessibleMemory);
         }
 
+        // Wine, Proton among them: ntdll's wine_get_version, or Steam's Proton environment when Wine hides its exports
+        bool OnWine()
+        {
+            HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+            return (ntdll && GetProcAddress(ntdll, "wine_get_version")) || GetEnvironmentVariableW(L"STEAM_COMPAT_DATA_PATH", nullptr, 0) != 0;
+        }
+
         // The dump code resolves delay-loaded imports when it first runs (rpcrt4's UuidCreate and others). After a crash
         // inside the loader those loads would wait for the crashed thread, so a dump without threads and modules is
         // written to a temporary file at install. That runs on the installing thread: on another thread a crash during
         // it could leave dbghelp's lock held by a load waiting for the crashed thread.
+        // Not under Wine: there MiniDumpWriteDump, called while this thread holds the loader lock (install runs in
+        // DllMain), deadlocks with the other threads before the game opens a window.
         void WarmUpDump()
         {
+            if (OnWine()) return;
             auto writeDump = g.env.dbghelp.MiniDumpWriteDump;
             wchar_t dir[MAX_PATH], path[MAX_PATH];
             if (!writeDump || !GetTempPathW(MAX_PATH, dir) || !GetTempFileNameW(dir, L"ual", 0, path)) return;
