@@ -17,6 +17,10 @@ namespace ual::startup
     // Loads right away if nothing could be hooked. False if another loader copy already hooks.
     bool HookEntryPointsInline();
 
+    // Before any plugin loads: watches the DLLs the process loads, for the MTLX.dll fix (mtlx.hpp) and for ordinal
+    // imports of the DLL the loader stands in for, in the DLLs already there too.
+    void WatchModules();
+
     // On DLL unload.
     void RestoreImports();
 

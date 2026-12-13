@@ -446,8 +446,10 @@ HOST_SCENARIO(vf_readfileex)
         HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
         if (!host.Check(h != INVALID_HANDLE_VALUE, label + ": open with FILE_FLAG_OVERLAPPED")) return;
         OVERLAPPED ov{};
+        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr); // ReadFileEx doesn't use it
         char buf[16];
         host.Check(ReadFileEx(h, buf, 8, &ov, ReadExDone) != FALSE, label + ": ReadFileEx succeeds");
+        host.CheckEq(WaitForSingleObject(ov.hEvent, 0), (DWORD)WAIT_TIMEOUT, label + ": hEvent is left alone");
         WaitForSingleObject(GetCurrentProcess(), 300); // non-alertable, the APC must not run
         host.CheckEq(g_cbCount.load(), 0, label + ": completion routine does not run outside an alertable wait");
         DWORD w = SleepEx(3000, TRUE);
@@ -613,6 +615,7 @@ HOST_SCENARIO(vf_findfirst)
         host.CheckEq(fd.nFileSizeLow, (DWORD)data.size(), "FindFirstFileW reports the virtual size");
         FindClose(f);
     }
+    host.Check(FindFirstFileW((ExeDir() + L"\\").c_str(), &fd) == INVALID_HANDLE_VALUE, "FindFirstFileW fails for a path ending with a backslash");
 }
 
 HOST_SCENARIO(vf_threads)
@@ -737,6 +740,10 @@ HOST_SCENARIO(vpath_vs_vfile)
     host.CheckEq(ReadFileW(L"pv.bin"), std::string("VFILE2"), "a higher priority virtual file replaces the virtual path");
     host.ual.AddVirtualPathForOverloadW(L"pv.bin", L"storage\\pv_target.bin", 999);
     host.CheckEq(ReadFileW(L"pv.bin"), std::string("VFILE2"), "a lower priority virtual path does not hide the virtual file");
+
+    host.Check(host.ual.AddVirtualPathForOverloadW(L"pv2.bin", L"storage\\pv_target.bin", 1001), "virtual path first");
+    host.Check(!AddVirtual(host, L"pv2.bin", "VFILE", 1000), "a lower priority virtual file is rejected");
+    host.CheckEq(ReadFileW(L"pv2.bin"), std::string("MAPPED"), "a lower priority virtual file does not hide the virtual path");
 }
 
 HOST_SCENARIO(vpath_chain)

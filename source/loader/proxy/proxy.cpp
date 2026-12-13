@@ -353,21 +353,35 @@ namespace ual::proxy
         }
     }
 
+    namespace
+    {
+        // the loader's exports that stand for this DLL's
+        std::vector<const NamedThunk*> ThunksOf(std::wstring_view dllName)
+        {
+            std::vector<const NamedThunk*> thunks;
+            const ProxyName* entry = nullptr;
+            for (const auto& n : kNames)
+                if (IEquals(dllName, n.file)) entry = &n;
+            if (!entry) return thunks;
+            auto p = FindProxy(entry->proxy);
+            for (const auto& t : kThunks)
+                if (!strcmp(t.proxy, entry->proxy) || (p && (p->flags & UAL_SHARED) && !strcmp(t.proxy, "shared")) ||
+                    (p && (p->flags & UAL_APPCOMPAT) && !strcmp(t.proxy, "appcompat")))
+                    thunks.push_back(&t);
+            return thunks;
+        }
+
+        const void* EntryOf(const std::vector<const NamedThunk*>& thunks, std::string_view name)
+        {
+            for (auto t : thunks)
+                if (name == t->name) return t->entry;
+            return nullptr;
+        }
+    }
+
     const void* ExportFor(std::wstring_view dllName, std::string_view name)
     {
-        const ProxyName* entry = nullptr;
-        for (const auto& n : kNames)
-            if (IEquals(dllName, n.file)) entry = &n;
-        if (!entry) return nullptr;
-        auto p = FindProxy(entry->proxy);
-        for (const auto& t : kThunks)
-        {
-            if (name != t.name) continue;
-            if (!strcmp(t.proxy, entry->proxy) || (p && (p->flags & UAL_SHARED) && !strcmp(t.proxy, "shared")) ||
-                (p && (p->flags & UAL_APPCOMPAT) && !strcmp(t.proxy, "appcompat")))
-                return t.entry;
-        }
-        return nullptr;
+        return EntryOf(ThunksOf(dllName), name);
     }
 
     std::vector<std::pair<WORD, const void*>> OrdinalEntries(std::wstring_view dllName)
@@ -385,12 +399,14 @@ namespace ual::proxy
         for (const auto& o : kOrdinals)
             if (IEquals(dllName, o.dll)) set(o.ordinal, o.entry);
 
+        auto thunks = ThunksOf(dllName);
+        if (thunks.empty()) return result;
         // mapped as an image resource, so no DllMain runs and no imports are resolved
         auto path = SystemDirectory() + std::wstring(dllName);
         if (HMODULE image = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_AS_IMAGE_RESOURCE | LOAD_LIBRARY_AS_DATAFILE))
         {
             ForEachNamedExport((const BYTE*)((uintptr_t)image & ~(uintptr_t)3), [&](WORD ordinal, const char* name) {
-                if (auto e = ExportFor(dllName, name)) set(ordinal, e);
+                if (auto e = EntryOf(thunks, name)) set(ordinal, e);
             });
             FreeLibrary(image);
         }

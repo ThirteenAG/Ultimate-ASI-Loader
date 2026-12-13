@@ -365,6 +365,21 @@ HOST_SCENARIO(iat_restored)
     host.Check(offenders.empty(), "no kernel32 import of the executable points into the loader after plugin loading", offenders);
 }
 
+// dsound.lib imports by ordinal, and the loader's ordinals aren't the system DLL's. args: the importing module, or empty for the executable
+HOST_SCENARIO(ordinal_import)
+{
+    if (!host.RequireUal()) return;
+    HMODULE importer = GetModuleHandleW(args.empty() ? nullptr : args.c_str());
+    if (!host.Check(importer != nullptr, "the importing module is loaded")) return;
+    int slots = 0;
+    ForEachImport(importer, [&](const std::string& dll, const std::string& fn, void** slot) {
+        if (_stricmp(dll.c_str(), "dsound.dll") || fn != "#11") return;
+        ++slots;
+        host.Check(*slot == (void*)GetProcAddress(host.ual.module, "DirectSoundCreate8"), "ordinal 11 reaches the loader's DirectSoundCreate8");
+    });
+    host.CheckEq(slots, 1, "imports of ordinal 11");
+}
+
 // CoCreateInstance is redirected so DirectInput/DirectSound/WinInet objects come from a
 // local wrapper DLL. They must still work. "hook=1" expects the IAT slot in the loader.
 HOST_SCENARIO(cocreate)

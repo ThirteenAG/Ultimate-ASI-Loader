@@ -119,10 +119,14 @@ namespace ual::vfs
     bool AddApiFile(const std::wstring& key, const std::wstring& display, const uint8_t* data, size_t size, int priority)
     {
         std::unique_lock lock(g_lock);
-        if (auto p = g_paths.find(key); p != g_paths.end() && p->second.priority < priority)
+        if (auto p = g_paths.find(key); p != g_paths.end())
         {
-            g_paths.erase(p);
-            RemoveFolders(key);
+            if (p->second.priority > priority) return false;
+            if (p->second.priority < priority)
+            {
+                g_paths.erase(p);
+                RemoveFolders(key);
+            }
         }
         if (auto f = g_files.find(key); f != g_files.end())
         {

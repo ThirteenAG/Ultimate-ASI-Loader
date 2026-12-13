@@ -75,6 +75,12 @@ namespace ual::vfs
         // possibly inside one of these locks, so from then on every hook passes straight through.
         std::atomic<bool> g_passThrough{ false };
 
+        // whether a call goes to the original function without looking for an overloaded file
+        bool IsDirect(const void* caller)
+        {
+            return g_passThrough.load(std::memory_order_relaxed) || IsSelfAddress(caller);
+        }
+
         std::shared_ptr<VirtualHandle> FindHandle(HANDLE h)
         {
             if (g_handleCount.load(std::memory_order_relaxed) == 0 || !h || h == INVALID_HANDLE_VALUE) return nullptr;
@@ -195,7 +201,7 @@ namespace ual::vfs
 
         HANDLE Create(const void* caller, const CreateArgs& a)
         {
-            if (IsSelfAddress(caller) || g_passThrough.load(std::memory_order_relaxed)) return CallCreate(a, nullptr);
+            if (IsDirect(caller)) return CallCreate(a, nullptr);
             std::wstring key, full;
             bool keyed = a.kind == 0 ? MakeKeyA(a.nameA, key, &full) : MakeKey(a.nameW, key, &full);
             if (!keyed) return CallCreate(a, nullptr);
@@ -248,7 +254,7 @@ namespace ual::vfs
         template<class Original>
         BOOL AttributesEx(const void* caller, const std::wstring* keyOrNull, Original&& original, WIN32_FILE_ATTRIBUTE_DATA* out)
         {
-            if (IsSelfAddress(caller) || !keyOrNull) return original(nullptr);
+            if (IsDirect(caller) || !keyOrNull) return original(nullptr);
             Resolved r = Resolve(*keyOrNull);
             switch (r.kind)
             {
@@ -270,7 +276,7 @@ namespace ual::vfs
         DWORD WINAPI hkGetFileAttributesW(LPCWSTR n)
         {
             std::wstring key;
-            bool keyed = !IsSelfAddress(_ReturnAddress()) && MakeKey(n, key);
+            bool keyed = !IsDirect(_ReturnAddress()) && MakeKey(n, key);
             WIN32_FILE_ATTRIBUTE_DATA d{};
             DWORD result = INVALID_FILE_ATTRIBUTES;
             BOOL ok = AttributesEx(nullptr, keyed ? &key : nullptr, [&](LPCWSTR p) {
@@ -283,7 +289,7 @@ namespace ual::vfs
         DWORD WINAPI hkGetFileAttributesA(LPCSTR n)
         {
             std::wstring key;
-            bool keyed = !IsSelfAddress(_ReturnAddress()) && MakeKeyA(n, key);
+            bool keyed = !IsDirect(_ReturnAddress()) && MakeKeyA(n, key);
             WIN32_FILE_ATTRIBUTE_DATA d{};
             DWORD result = INVALID_FILE_ATTRIBUTES;
             BOOL ok = AttributesEx(nullptr, keyed ? &key : nullptr, [&](LPCWSTR p) {
@@ -296,7 +302,7 @@ namespace ual::vfs
         BOOL WINAPI hkGetFileAttributesExW(LPCWSTR n, GET_FILEEX_INFO_LEVELS level, LPVOID info)
         {
             std::wstring key;
-            bool keyed = level == GetFileExInfoStandard && !IsSelfAddress(_ReturnAddress()) && MakeKey(n, key);
+            bool keyed = level == GetFileExInfoStandard && !IsDirect(_ReturnAddress()) && MakeKey(n, key);
             return AttributesEx(nullptr, keyed ? &key : nullptr, [&](LPCWSTR p) { return oGetFileAttributesExW(p ? p : n, level, info); },
                                 (WIN32_FILE_ATTRIBUTE_DATA*)info);
         }
@@ -304,7 +310,7 @@ namespace ual::vfs
         BOOL WINAPI hkGetFileAttributesExA(LPCSTR n, GET_FILEEX_INFO_LEVELS level, LPVOID info)
         {
             std::wstring key;
-            bool keyed = level == GetFileExInfoStandard && !IsSelfAddress(_ReturnAddress()) && MakeKeyA(n, key);
+            bool keyed = level == GetFileExInfoStandard && !IsDirect(_ReturnAddress()) && MakeKeyA(n, key);
             return AttributesEx(nullptr, keyed ? &key : nullptr,
                                 [&](LPCWSTR p) { return p ? oGetFileAttributesExW(p, level, info) : oGetFileAttributesExA(n, level, info); },
                                 (WIN32_FILE_ATTRIBUTE_DATA*)info);
@@ -324,7 +330,7 @@ namespace ual::vfs
 
         std::shared_ptr<VirtualFind> FindSearch(HANDLE h)
         {
-            if (g_findCount.load(std::memory_order_relaxed) == 0) return nullptr;
+            if (g_findCount.load(std::memory_order_relaxed) == 0 || g_passThrough.load(std::memory_order_relaxed)) return nullptr;
             std::shared_lock lock(g_findLock);
             auto it = g_finds.find(h);
             return it == g_finds.end() ? nullptr : it->second;
@@ -356,6 +362,7 @@ namespace ual::vfs
             std::wstring dir = sep == std::wstring::npos ? L"." : (sep == 0 ? pattern.substr(0, 1) : pattern.substr(0, sep));
             if (sep != std::wstring::npos && sep == 2 && pattern[1] == L':') dir = pattern.substr(0, 3); // "C:\x"
             std::wstring mask = sep == std::wstring::npos ? pattern : pattern.substr(sep + 1);
+            if (mask.empty()) return false; // a path ending with a backslash always fails
             std::wstring dirKey;
             if (!MakeKey(dir.c_str(), dirKey)) return false;
             std::vector<ListedItem> overlay;
@@ -418,7 +425,7 @@ namespace ual::vfs
         HANDLE FindFirstW(const void* caller, LPCWSTR name, FINDEX_INFO_LEVELS level, WIN32_FIND_DATAW* data, FINDEX_SEARCH_OPS op, LPVOID filter, DWORD flags)
         {
             std::vector<WIN32_FIND_DATAW> items;
-            if (IsSelfAddress(caller) || !name || !data || !MergedListing(name, level, op, flags, items))
+            if (IsDirect(caller) || !name || !data || !MergedListing(name, level, op, flags, items))
                 return oFindFirstFileExW(name, level, data, op, filter, flags);
             return BeginVirtualFind(std::move(items), data);
         }
@@ -426,7 +433,7 @@ namespace ual::vfs
         HANDLE FindFirstA(const void* caller, LPCSTR name, FINDEX_INFO_LEVELS level, WIN32_FIND_DATAA* data, FINDEX_SEARCH_OPS op, LPVOID filter, DWORD flags)
         {
             std::vector<WIN32_FIND_DATAW> items;
-            if (IsSelfAddress(caller) || !name || !data || !MergedListing(FromFileApiString(name), level, op, flags, items))
+            if (IsDirect(caller) || !name || !data || !MergedListing(FromFileApiString(name), level, op, flags, items))
                 return oFindFirstFileExA(name, level, data, op, filter, flags);
             WIN32_FIND_DATAW first;
             HANDLE h = BeginVirtualFind(std::move(items), &first);
@@ -473,7 +480,7 @@ namespace ual::vfs
 
         BOOL WINAPI hkFindClose(HANDLE h)
         {
-            if (g_findCount.load(std::memory_order_relaxed))
+            if (g_findCount.load(std::memory_order_relaxed) && !g_passThrough.load(std::memory_order_relaxed))
             {
                 std::unique_lock lock(g_findLock);
                 if (g_finds.erase(h))
@@ -495,44 +502,27 @@ namespace ual::vfs
             wchar_t temp[MAX_PATH];
             DWORD n = GetTempPathW(MAX_PATH, temp);
             if (!n || n >= MAX_PATH) return {};
-            uint64_t size = r.data->Size();
-            uint64_t id = FileIndex(r.path) ^ (size * 0x9E3779B97F4A7C15ull) ^ (((uint64_t)r.data->written.dwHighDateTime << 32) | r.data->written.dwLowDateTime);
+            std::string contents((size_t)r.data->Size(), '\0');
+            uint64_t id = 1469598103934665603ull; // the folder is named after the contents, so every run uses the same copy
+            for (size_t offset = 0; offset < contents.size();)
+            {
+                DWORD got = 0;
+                if (!r.data->Read(offset, contents.data() + offset, (DWORD)(contents.size() - offset), got) || !got) return {};
+                offset += got;
+            }
+            for (char c : contents) id = (id ^ (uint8_t)c) * 1099511628211ull;
             wchar_t sub[32];
             swprintf_s(sub, L"%016llx", (unsigned long long)id);
-            std::wstring dir = std::wstring(temp, n) + L"Ultimate-ASI-Loader\\" + sub;
-            std::wstring path = dir + L"\\" + FileNameOf(r.path);
+            std::wstring root = std::wstring(temp, n) + L"Ultimate-ASI-Loader", dir = root + L"\\" + sub, path = dir + L"\\" + FileNameOf(r.path);
             // %TEMP% is writable by every process of the user, so a cached copy counts only if its bytes still match
-            WIN32_FILE_ATTRIBUTE_DATA a;
-            if (oGetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a) && (((uint64_t)a.nFileSizeHigh << 32) | a.nFileSizeLow) == size)
-            {
-                HANDLE existing = oCreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-                if (existing != INVALID_HANDLE_VALUE)
-                {
-                    std::vector<uint8_t> mine(1 << 20), theirs(1 << 20);
-                    bool same = true;
-                    for (uint64_t offset = 0; same && offset < size;)
-                    {
-                        DWORD got = 0, read = 0;
-                        same = r.data->Read(offset, mine.data(), (DWORD)mine.size(), got) && got && oReadFile(existing, theirs.data(), got, &read, nullptr) &&
-                               read == got && memcmp(mine.data(), theirs.data(), got) == 0;
-                        offset += got;
-                    }
-                    oCloseHandle(existing);
-                    if (same) return path;
-                }
-            }
-            CreateDirectoryW((std::wstring(temp, n) + L"Ultimate-ASI-Loader").c_str(), nullptr);
+            std::string existing;
+            if (ReadWholeFile(path, existing) && existing == contents) return path;
+            CreateDirectoryW(root.c_str(), nullptr);
             CreateDirectoryW(dir.c_str(), nullptr);
             HANDLE f = oCreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
             if (f == INVALID_HANDLE_VALUE) return {};
-            std::vector<uint8_t> buf(1 << 20);
-            bool ok = true;
-            for (uint64_t offset = 0; ok && offset < size;)
-            {
-                DWORD got = 0, written = 0;
-                ok = r.data->Read(offset, buf.data(), (DWORD)buf.size(), got) && got && oWriteFile(f, buf.data(), got, &written, nullptr) && written == got;
-                offset += got;
-            }
+            DWORD written = 0;
+            bool ok = oWriteFile(f, contents.data(), (DWORD)contents.size(), &written, nullptr) && written == contents.size();
             oCloseHandle(f);
             if (!ok) DeleteFileW(path.c_str());
             return ok ? path : std::wstring();
@@ -541,7 +531,7 @@ namespace ual::vfs
         HMODULE LoadLibraryCommon(const void* caller, const std::wstring* key, LPCWSTR nameW, LPCSTR nameA, HANDLE file, DWORD flags)
         {
             auto original = [&](LPCWSTR p) { return p ? oLoadLibraryExW(p, file, flags) : (nameA ? oLoadLibraryExA(nameA, file, flags) : oLoadLibraryExW(nameW, file, flags)); };
-            if (IsSelfAddress(caller) || !key) return original(nullptr);
+            if (IsDirect(caller) || !key) return original(nullptr);
             Resolved r = Resolve(*key);
             if (r.kind == Resolved::Physical) return original(r.path.c_str());
             if (r.kind == Resolved::Virtual)
@@ -555,14 +545,14 @@ namespace ual::vfs
         HMODULE WINAPI hkLoadLibraryExW(LPCWSTR n, HANDLE f, DWORD x)
         {
             std::wstring key;
-            bool keyed = MakeKey(n, key);
+            bool keyed = !IsDirect(_ReturnAddress()) && MakeKey(n, key);
             return LoadLibraryCommon(_ReturnAddress(), keyed ? &key : nullptr, n, nullptr, f, x);
         }
 
         HMODULE WINAPI hkLoadLibraryExA(LPCSTR n, HANDLE f, DWORD x)
         {
             std::wstring key;
-            bool keyed = MakeKeyA(n, key);
+            bool keyed = !IsDirect(_ReturnAddress()) && MakeKeyA(n, key);
             return LoadLibraryCommon(_ReturnAddress(), keyed ? &key : nullptr, nullptr, n, f, x);
         }
 
@@ -596,7 +586,7 @@ namespace ual::vfs
             {
                 ov->Internal = eof ? kStatusEndOfFile : 0;
                 ov->InternalHigh = got;
-                if (ov->hEvent) SetEvent(ov->hEvent);
+                if (ov->hEvent && !completion) SetEvent(ov->hEvent); // ReadFileEx leaves hEvent to the caller, for any value
                 // EOF is an error for OVERLAPPED reads, not for plain synchronous ones
                 if (eof)
                 {
@@ -767,11 +757,11 @@ namespace ual::vfs
         BOOL WINAPI hkDuplicateHandle(HANDLE srcProcess, HANDLE src, HANDLE dstProcess, LPHANDLE dst, DWORD access, BOOL inherit, DWORD options)
         {
             auto vh = FindHandle(src);
+            if (vh && GetProcessId(srcProcess) != GetCurrentProcessId()) vh = nullptr; // the same value in another process
+            // before the call, which closes the source even if it fails: the value may be reused right away
+            if (vh && (options & DUPLICATE_CLOSE_SOURCE)) Unregister(src);
             BOOL ok = oDuplicateHandle(srcProcess, src, dstProcess, dst, access, inherit, options);
-            if (!vh || !ok) return ok;
-            bool local = GetProcessId(srcProcess) == GetCurrentProcessId() && GetProcessId(dstProcess) == GetCurrentProcessId();
-            if (options & DUPLICATE_CLOSE_SOURCE) Unregister(src);
-            if (local && dst && *dst)
+            if (vh && ok && dst && *dst && GetProcessId(dstProcess) == GetCurrentProcessId())
             {
                 // the copy shares the file position, like a duplicated file handle
                 std::shared_ptr<VirtualHandle> replaced; // released after the lock, see Unregister
@@ -934,8 +924,9 @@ namespace ual::vfs
         // no writable view of a read-only mapping, no executable view without PAGE_EXECUTE_*.
         HANDLE MapVirtual(VirtualHandle& vh, LPSECURITY_ATTRIBUTES sa, DWORD protect, DWORD maxHigh, DWORD maxLow, LPCWSTR name)
         {
-            uint64_t size = vh.Size(), wanted = ((uint64_t)maxHigh << 32) | maxLow;
-            if (wanted > size) size = wanted;
+            // read once: a plugin may append to the file meanwhile
+            const uint64_t contents = vh.Directory() ? 0 : vh.Size(), wanted = ((uint64_t)maxHigh << 32) | maxLow;
+            const uint64_t size = (std::max)(contents, wanted);
             if (vh.Directory() || size == 0)
             {
                 SetLastError(ERROR_FILE_INVALID);
@@ -955,10 +946,10 @@ namespace ual::vfs
                 return nullptr;
             }
             bool ok = true;
-            for (uint64_t offset = 0, total = vh.Size(); ok && offset < total;)
+            for (uint64_t offset = 0; ok && offset < contents;)
             {
                 DWORD got = 0;
-                ok = vh.data->Read(offset, (uint8_t*)view + offset, (DWORD)(std::min<uint64_t>)(total - offset, 1u << 30), got) && got;
+                ok = vh.data->Read(offset, (uint8_t*)view + offset, (DWORD)(std::min<uint64_t>)(contents - offset, 1u << 30), got) && got;
                 offset += got;
             }
             UnmapViewOfFile(view);

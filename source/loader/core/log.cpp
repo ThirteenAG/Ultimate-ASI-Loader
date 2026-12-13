@@ -25,8 +25,9 @@ namespace ual::log
 
         int FormatLine(char* out, size_t size, const char* format, va_list args)
         {
-            if (_locale_t loc = Utf8Locale()) return _vsnprintf_l(out, size, format, loc, args);
-            return vsnprintf(out, size, format, args);
+            _locale_t loc = Utf8Locale();
+            int n = loc ? _vsnprintf_s_l(out, size, _TRUNCATE, format, loc, args) : _vsnprintf_s(out, size, _TRUNCATE, format, args);
+            return n < 0 ? (int)strnlen(out, size) : n; // a line too long for the buffer keeps its beginning
         }
     }
 
@@ -69,7 +70,7 @@ namespace ual::log
         va_start(args, format);
         int m = FormatLine(line + n, sizeof(line) - n - 2, format, args);
         va_end(args);
-        n = m < 0 ? n : (std::min)((int)sizeof(line) - 3, n + m);
+        n += m;
         line[n++] = '\r';
         line[n++] = '\n';
         AcquireSRWLockExclusive(&g_lock);

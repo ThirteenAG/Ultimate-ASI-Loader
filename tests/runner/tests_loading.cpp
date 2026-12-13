@@ -571,6 +571,39 @@ ARCH_TEST("the loader stays mapped when the game frees it after loading the plug
     CHECK_MSG(f->get("mapped") == "1", "the loader was unmapped by FreeLibrary after it loaded the plugins");
 }
 
+// The loader asks Windows to be told about DLL loads, and left that registered when it was unmapped.
+ARCH_TEST("a second loader copy can be freed before the plugins load", "[loading]")
+{
+    Sandbox sb(arch);
+    sb.Loader(L"dinput8.dll");
+    sb.Loader(L"dsound.dll");
+    sb.Host();
+    sb.Probe(L"scripts/probe.asi");
+    sb.Probe(L"other.dll");
+    auto r = sb.Run({ L"load:dinput8.dll", L"load:dsound.dll", L"free:dsound.dll", L"load:other.dll", L"trigger:Sleep", L"snapshot" });
+    REQUIRE_HOST_OK(r);
+    auto f = r.Last("host", "free");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(f->get("mapped"), std::string("0"));
+    CHECK_EQ(r.Inits("probe.asi"), 1);
+}
+
+ARCH_TEST("ordinal imports of the proxied DLL reach the right functions", "[loading][proxy][ordinals]")
+{
+    for (const wchar_t* dontLoad : { L"1", L"0" })
+    {
+        Sandbox sb(arch);
+        sb.Loader(L"dsound.dll");
+        sb.Host(L"dsound");
+        sb.Copy(sb.arch.tests / L"probe_ordinal.asi", L"scripts/ordinal.asi");
+        sb.Ini(L"global.ini", L"GlobalSets", L"DontLoadFromDllMain", dontLoad);
+        auto r = sb.Run({ L"scenario:ordinal_import" });
+        REQUIRE_SCENARIO(r, "ordinal_import");
+        auto r2 = sb.Run({ L"scenario:ordinal_import|ordinal.asi" });
+        REQUIRE_SCENARIO(r2, "ordinal_import");
+    }
+}
+
 ARCH_TEST("an unsupported DLL name shows an error and terminates the process", "[loading][errors][ui]")
 {
     Sandbox sb(arch);
@@ -1021,6 +1054,25 @@ ARCH_TEST("crash reports: a crash inside a DLL load notification is reported", "
 }
 
 // Some installs have the loader under several proxy names; each copy chains the filter of the one before it.
+// Before the game's code starts the minidump code isn't prepared, and would wait for the crashed thread's locks.
+ARCH_TEST("crash reports: a crash inside the loader before the game starts gets a log and doesn't hang", "[crashdumps]")
+{
+    Sandbox sb(arch);
+    sb.Loader(L"dinput8.dll");
+    sb.Host();
+    sb.Mkdir(L"CrashDumps");
+    RunOptions o;
+    o.timeoutMs = 60000;
+    auto r = sb.Run({ L"load:dinput8.dll", L"crashnotify:msimg32.dll" }, o);
+    REQUIRE_MSG(!r.timedOut, "the process hung");
+    CHECK(r.exitCode == (DWORD)EXCEPTION_ACCESS_VIOLATION);
+    auto logs = DumpFiles(sb, L".log");
+    REQUIRE(logs.size() == 1);
+    auto text = ReadFileBytes(logs[0]);
+    CHECK(Contains(text, "while Windows was loading a DLL"));
+    CHECK(Contains(text, "End of report."));
+}
+
 ARCH_TEST("crash reports: three loader copies in one process write one report", "[crashdumps][multi]")
 {
     for (const wchar_t* crash : { L"crash", L"crashnotify:msimg32.dll" })

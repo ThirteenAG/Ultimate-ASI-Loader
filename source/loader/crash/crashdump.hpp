@@ -21,6 +21,10 @@ namespace crashdump
     // False if crash dumps are disabled or there is no CrashDumps folder.
     bool Install(HMODULE loader, const Settings& settings);
 
+    // Lets the minidump code load what it needs while nothing is wrong. Called once, when the game's code starts and
+    // this thread isn't inside the loader. Until then a crash inside the loader gets a log without a minidump.
+    void PrepareDump();
+
     // Empty if not installed.
     const wchar_t* Folder();
 

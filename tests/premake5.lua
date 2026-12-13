@@ -1,6 +1,7 @@
 -- Test projects, included by the root premake5.lua. Outputs go to bin\<Win32|x64>\<config>\tests:
 --   probe.asi                instrumented plugin (tests/probe/probe.cpp)
 --   probe_missingdep.asi     plugin importing a DLL that is never deployed
+--   probe_ordinal.asi        plugin importing dsound.dll by ordinal
 --   probe_early*.asi         plugins marked UAL_EARLY: the probe, without InitializeASI, importing probe.asi,
 --                            and probe_missingdep_early.asi
 --   ual_missing_dependency.dll
@@ -63,6 +64,12 @@ test_project("ual_probe_missingdep", "SharedLib")
    targetextension ".asi"
    files { root .. "/tests/probe/missing_dependency.cpp" }
    links { "ual_missing_dependency" }
+
+test_project("ual_probe_ordinal", "SharedLib")
+   targetname "probe_ordinal"
+   targetextension ".asi"
+   files { root .. "/tests/probe/ordinal_import.cpp" }
+   links { "dsound" }
 
 -- marked for the early pass by tests/probe/early.rc
 local function early_probe(name, extra)

@@ -4,8 +4,10 @@
 // patched kernel32 functions get their original first bytes back; the patches return when it unloads, before the game's
 // own code runs.
 #pragma once
+#include <string_view>
 
 namespace ual::startup::mtlx
 {
-    void Install();
+    // After a DLL is loaded or before it is unloaded
+    void OnDll(std::wstring_view name, bool loaded);
 }

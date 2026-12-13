@@ -3,7 +3,6 @@
 #include "../core/pe.hpp"
 #include "../core/strings.hpp"
 #include <windows.h>
-#include <winternl.h>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -22,7 +21,6 @@ namespace ual::startup::mtlx
         };
 
         std::vector<Patch> g_patches;
-        PVOID g_cookie = nullptr;
 
         // An aligned 8-byte compare-exchange, so threads running into the function see the old or the new bytes
         bool Swap(BYTE* at, const BYTE* expected, const BYTE* replacement)
@@ -137,30 +135,12 @@ namespace ual::startup::mtlx
             UAL_LOG("MTLX.dll unloaded, %d of %d kernel32 patches back", back, (int)g_patches.size());
             g_patches.clear();
         }
-
-        struct DllNotificationData
-        {
-            ULONG Flags;
-            PCUNICODE_STRING FullDllName;
-            PCUNICODE_STRING BaseDllName;
-            PVOID DllBase;
-            ULONG SizeOfImage;
-        };
-
-        VOID CALLBACK OnDllNotification(ULONG reason, const DllNotificationData* data, PVOID)
-        {
-            if (!data || !data->BaseDllName || !data->BaseDllName->Buffer) return;
-            std::wstring_view name(data->BaseDllName->Buffer, data->BaseDllName->Length / sizeof(wchar_t));
-            if (!IEquals(name, L"MTLX.dll")) return;
-            if (reason == 1 /* loaded */) Unpatch();
-            else if (reason == 2 /* unloaded */) Repatch();
-        }
     }
 
-    void Install()
+    void OnDll(std::wstring_view name, bool loaded)
     {
-        using RegisterFn = NTSTATUS(NTAPI*)(ULONG, PVOID, PVOID, PVOID*);
-        auto reg = (RegisterFn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "LdrRegisterDllNotification");
-        if (reg && !g_cookie) reg(0, (PVOID)OnDllNotification, nullptr, &g_cookie);
+        if (!IEquals(name, L"MTLX.dll")) return;
+        if (loaded) Unpatch();
+        else Repatch();
     }
 }

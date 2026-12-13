@@ -35,6 +35,7 @@ namespace crashdump
             volatile LONG crashing = 0;
             volatile LONG progress = 0; // bumped by the reporter as it writes, see WaitForReport
             DWORD warmUpThread = 0;     // see WarmUpDump
+            volatile LONG dumpReady = 0; // WarmUpDump finished
             HANDLE instance = nullptr;  // see Install
             CrashInfo crash;
             char* log = nullptr;
@@ -406,10 +407,11 @@ namespace crashdump
 
         // The dump code resolves delay-loaded imports when it first runs (rpcrt4's UuidCreate and others). After a crash
         // inside the loader those loads would wait for the crashed thread, so a dump without threads and modules is
-        // written to a temporary file at install. That runs on the installing thread: on another thread a crash during
-        // it could leave dbghelp's lock held by a load waiting for the crashed thread.
-        // Not under Wine: there MiniDumpWriteDump, called while this thread holds the loader lock (install runs in
-        // DllMain), deadlocks with the other threads before the game opens a window.
+        // written to a temporary file once the game's code starts. Not at install, which runs in DllMain: with the
+        // loader lock held, MiniDumpWriteDump can wait for a thread that waits for that lock, and the game never opens
+        // a window. It runs on the calling thread: on another thread a crash during it could leave dbghelp's lock held
+        // by a load waiting for the crashed thread.
+        // Not under Wine, where this dump has kept games from starting: a crash inside the loader gets no dump there.
         void WarmUpDump()
         {
             if (OnWine()) return;
@@ -433,6 +435,7 @@ namespace crashdump
             }
             g.warmUpThread = 0;
             CloseHandle(f);
+            InterlockedExchange(&g.dumpReady, 1);
         }
 
         bool WriteDump(const wchar_t* path, const char* comment, size_t commentSize)
@@ -676,7 +679,8 @@ namespace crashdump
             if (logFile != INVALID_HANDLE_VALUE) CloseHandle(logFile);
             else if (logSize) WriteAll(path, g.log, logSize);
             swprintf_s(path, L"%s.dmp", base);
-            GuardedDump(path, logSize);
+            // inside the loader, a dump that isn't prepared would hang the process (see WarmUpDump)
+            if (!g.crash.insideLoader || g.dumpReady) GuardedDump(path, logSize);
             // best effort, needs the crashed process's heap
             GuardedFinish(base);
         }
@@ -982,7 +986,6 @@ namespace crashdump
         UINT sn = GetSystemDirectoryW(psapi, MAX_PATH);
         if (sn && sn + 11 < MAX_PATH && !wcscat_s(psapi, L"\\psapi.dll")) LoadLibraryExW(psapi, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
         HookDumpLoads();
-        WarmUpDump();
 
         g_gameFilterSlot = TlsAlloc();
         g.log = (char*)VirtualAlloc(nullptr, kLogCapacity, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -1017,6 +1020,11 @@ namespace crashdump
         }
         g.installed = true;
         return true;
+    }
+
+    void PrepareDump()
+    {
+        if (g.installed && !g.dumpReady && !InsideLoader()) WarmUpDump();
     }
 
     const wchar_t* Folder()

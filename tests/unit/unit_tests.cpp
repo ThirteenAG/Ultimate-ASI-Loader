@@ -749,6 +749,17 @@ TEST_CASE("PatchKernel32 redirects named kernel32 imports and RestoreSlots undoe
     CHECK(iat[1] == sysinfo);
 }
 
+TEST_CASE("RestoreSlots undoes a function imported twice", "[iat]")
+{
+    void* sleep = K32("Sleep");
+    FakeImage img({ { "KERNEL32.dll", { "Sleep" }, { sleep } }, { "api-ms-win-core-synch-l1-2-0.dll", { "Sleep" }, { sleep } } });
+    startup::ModuleImports rec;
+    startup::PatchKernel32(pe::Image(img.module()), rec);
+    startup::RestoreSlots(rec.kernel32);
+    CHECK(img.iat("KERNEL32.dll")[0] == sleep);
+    CHECK(img.iat("api-ms-win-core-synch-l1-2-0.dll")[0] == sleep);
+}
+
 TEST_CASE("PatchKernel32 recognises API-set imports and bound imports by address", "[iat]")
 {
     void* sleep = K32("Sleep");
@@ -777,9 +788,11 @@ TEST_CASE("PatchOrdinals redirects ordinal imports of the proxied DLL", "[iat][o
 {
     HMODULE dsound = LoadLibraryW(L"dsound.dll");
     REQUIRE(dsound);
-    FakeImage img({ { "dsound.dll", { "#1", "#2", "#11" }, { (void*)1, (void*)2, (void*)3 } } });
-    startup::PatchOrdinals(pe::Image(img.module()), dsound, L"dsound.dll");
+    void* ours = (void*)GetProcAddress(dsound, MAKEINTRESOURCEA(1)); // any export of the DLL posing as dsound.dll
+    FakeImage img({ { "dsound.dll", { "#1", "#2", "#11", "#1" }, { ours, ours, ours, (void*)&wmain } } });
+    startup::PatchOrdinals(pe::Image(img.module()), dsound, "dsound.dll", proxy::OrdinalEntries(L"dsound.dll"));
     auto iat = img.iat("dsound.dll");
+    CHECK_MSG(iat[3] == (void*)&wmain, "an import resolved to another copy of the DLL is untouched");
     CHECK(iat[0] == OrdinalEntry(L"dsound.dll", 1));
     CHECK(iat[1] == OrdinalEntry(L"dsound.dll", 2));
     CHECK(iat[2] == OrdinalEntry(L"dsound.dll", 11));
@@ -793,7 +806,7 @@ TEST_CASE("PatchOrdinals handles every dsound ordinal in bound imports", "[iat][
     auto byOrd = [&](int o) { return (void*)GetProcAddress(dsound, MAKEINTRESOURCEA(o)); };
     // Bound import: no OriginalFirstThunk, the IAT holds resolved addresses
     FakeImage img({ { "dsound.dll", {}, { byOrd(1), byOrd(2), byOrd(3), byOrd(11) } } });
-    startup::PatchOrdinals(pe::Image(img.module()), dsound, L"DSOUND.DLL");
+    startup::PatchOrdinals(pe::Image(img.module()), dsound, "dsound.dll", proxy::OrdinalEntries(L"DSOUND.DLL"));
     auto iat = img.iat("dsound.dll");
     CHECK(iat[0] == OrdinalEntry(L"dsound.dll", 1));
     CHECK_MSG(iat[1] == OrdinalEntry(L"dsound.dll", 2), "ordinal 2 (DirectSoundEnumerateA) is not redirected");

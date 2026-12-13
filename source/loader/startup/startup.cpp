@@ -1,11 +1,13 @@
 #include "startup.hpp"
 #include "imports.hpp"
+#include "mtlx.hpp"
 #include "../core/hooks.hpp"
 #include "../core/loader.hpp"
 #include "../core/log.hpp"
 #include "../core/paths.hpp"
 #include "../core/pe.hpp"
 #include "../core/strings.hpp"
+#include "../crash/crashdump.hpp"
 #include "../plugins/plugins.hpp"
 #include "../proxy/proxy.hpp"
 #include "../vfs/vfs.hpp"
@@ -13,6 +15,7 @@
 #include "../../compat/d3d8/maximized_shim.hpp"
 #endif
 #include <initguid.h>
+#include <winternl.h>
 #include <algorithm>
 #include <intrin.h>
 #include <string>
@@ -428,7 +431,7 @@ namespace ual::startup
         {
             void* original = pe::WritePointer(slot, replacement);
             if (*slot != replacement) return; // the page could not be made writable (ACG, a protector's guard): not patched
-            record[name] = { slot, original };
+            record.emplace(name, PatchedSlot{ slot, original });
         }
 
         bool IsKernel32Like(std::string_view dll)
@@ -516,38 +519,61 @@ namespace ual::startup
     }
 
     // Our export ordinals differ from the system DLL's, so ordinal imports of the proxied DLL are redirected.
-    void PatchOrdinals(const pe::Image& img, HMODULE self, std::wstring_view selfName)
+    void PatchOrdinals(const pe::Image& img, HMODULE self, std::string_view selfName, const std::vector<std::pair<WORD, const void*>>& entries)
     {
-        std::string selfAnsi = WideToAnsi(ToLower(std::wstring(selfName)));
-        std::vector<std::pair<WORD, const void*>> entries; // built lazily
-        bool built = false;
-        auto entryFor = [&](WORD ordinal) -> const void* {
-            for (const auto& [o, e] : entries)
-                if (o == ordinal) return e;
-            return nullptr;
-        };
+        pe::Image loader(self);
         pe::ForEachImport(img, [&](const pe::ImportSlot& s) {
-            if (s.dll != selfAnsi || s.name) return true;
-            if (!built)
+            // resolved to the system's copy, or not resolved yet: not ours
+            if (s.dll != selfName || s.name || !loader.Contains(*s.slot)) return true;
+            for (const auto& [ordinal, entry] : entries)
             {
-                entries = proxy::OrdinalEntries(selfName);
-                built = true;
-            }
-            if (s.ordinal)
-            {
-                if (auto e = entryFor(s.ordinal)) pe::WritePointer(s.slot, (void*)e);
-            }
-            else // bound, find the ordinal the slot was bound to
-            {
-                for (const auto& [o, e] : entries)
-                    if (*s.slot == (void*)GetProcAddress(self, MAKEINTRESOURCEA(o)))
-                    {
-                        pe::WritePointer(s.slot, (void*)e);
-                        break;
-                    }
+                // a bound import only has the address, so find the ordinal it was bound to
+                if (s.ordinal ? ordinal != s.ordinal : *s.slot != (void*)GetProcAddress(self, MAKEINTRESOURCEA(ordinal))) continue;
+                pe::WritePointer(s.slot, (void*)entry);
+                break;
             }
             return true;
         });
+    }
+
+    namespace
+    {
+        std::string g_selfName;                                 // lower case
+        std::vector<std::pair<WORD, const void*>> g_ordinals; // proxy::OrdinalEntries of it
+        PVOID g_dllCookie = nullptr;
+
+        struct DllNotificationData
+        {
+            ULONG flags;
+            PCUNICODE_STRING fullName;
+            PCUNICODE_STRING baseName;
+            PVOID base;
+            ULONG size;
+        };
+
+        // Runs under the loader lock, before the DLL's DllMain. Its imports are resolved already.
+        VOID CALLBACK OnDllNotification(ULONG reason, const DllNotificationData* data, PVOID)
+        {
+            if (!data || !data->baseName || !data->baseName->Buffer) return;
+            bool loaded = reason == 1;
+            if (loaded) PatchOrdinals(pe::Image((HMODULE)data->base), Self().module, g_selfName, g_ordinals);
+            mtlx::OnDll(std::wstring_view(data->baseName->Buffer, data->baseName->Length / sizeof(wchar_t)), loaded);
+        }
+
+        FARPROC Ntdll(const char* name)
+        {
+            return GetProcAddress(GetModuleHandleW(L"ntdll.dll"), name);
+        }
+    }
+
+    void WatchModules()
+    {
+        g_selfName = WideToAnsi(ToLower(Self().name));
+        g_ordinals = proxy::OrdinalEntries(Self().name);
+        if (!g_ordinals.empty())
+            for (HMODULE m : LoadedModules()) PatchOrdinals(pe::Image(m), Self().module, g_selfName, g_ordinals);
+        using RegisterFn = LONG(NTAPI*)(ULONG, PVOID, PVOID, PVOID*);
+        if (auto reg = (RegisterFn)Ntdll("LdrRegisterDllNotification")) reg(0, (PVOID)OnDllNotification, nullptr, &g_dllCookie);
     }
 
     namespace
@@ -594,7 +620,6 @@ namespace ual::startup
             PatchKernel32(img, rec);
             PatchVccorlib(img, rec);
             PatchCom(img, rec);
-            PatchOrdinals(img, Self().module, Self().name);
             // only wrappers that can start loading count; LoadLibrary*/FreeLibrary wrappers never do
             auto triggers = [](const PatchedSlots& slots) {
                 for (const auto& [name, s] : slots)
@@ -662,6 +687,9 @@ namespace ual::startup
 
     void RestoreImports()
     {
+        using UnregisterFn = LONG(NTAPI*)(PVOID);
+        if (auto unreg = (UnregisterFn)Ntdll("LdrUnregisterDllNotification"); unreg && g_dllCookie) unreg(g_dllCookie);
+        g_dllCookie = nullptr;
         DisableInlineHooks();
         for (auto& m : g_modules)
         {
@@ -686,6 +714,7 @@ namespace ual::startup
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, (LPCWSTR)&LoadEverything, &pinned);
         UAL_LOG("loading%s", LoaderLockHeldByThisThread() ? " (loader lock held)" : "");
         proxy::LoadOriginalLibrary();
+        crashdump::PrepareDump();
         vfs::Setup();
 #ifndef _WIN64
         if (GetSettings().d3d8DisableMaximizedWindowedModeShim)
