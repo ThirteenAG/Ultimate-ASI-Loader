@@ -714,11 +714,11 @@ WORD WINAPI XSocketNTOHS(WORD netshort)
 // #39: XSocketNTOHL
 DWORD WINAPI XSocketNTOHL(DWORD netlong)
 {
-    WORD ret;
+    DWORD ret;
 
     TRACE("XSocketNTOHL  (a1 = %X)", netlong);
 
-    ret = (WORD)ntohl(netlong);
+    ret = ntohl(netlong);
 
     TRACE("- ret = %X", ret);
     return ret;
@@ -1762,6 +1762,7 @@ DWORD WINAPI XLivePBufferFree(FakePBuffer *pBuffer)
 
     HANDLE hHeap = GetProcessHeap();
 
+    CloseHandle(pBuffer->id);
     HeapFree(hHeap, NULL, pBuffer->pbData);
     HeapFree(hHeap, NULL, pBuffer);
 
@@ -2145,16 +2146,20 @@ int WINAPI XEnumerate(HANDLE hEnum, CHAR *pvBuffer, DWORD cbBuffer, PDWORD pcIte
 
     if (hEnum == g_dwMarketplaceContent && marketplaceEnumerate < marketplaceCount)
     {
-        // TODO: check full buffer
-        memcpy(pvBuffer, &marketplace, sizeof(XMARKETPLACE_CONTENTOFFER_INFO) * marketplaceCount);
+        // the game may ask for fewer items at a time than there are, the next call continues
+        DWORD count = marketplaceCount - marketplaceEnumerate;
+        if (count > cbBuffer / sizeof(XMARKETPLACE_CONTENTOFFER_INFO))
+            count = cbBuffer / sizeof(XMARKETPLACE_CONTENTOFFER_INFO);
+
+        memcpy(pvBuffer, &marketplace[marketplaceEnumerate], sizeof(XMARKETPLACE_CONTENTOFFER_INFO) * count);
 
         if (async == FALSE)
-            *pcItemsReturned = marketplaceCount;
+            *pcItemsReturned = count;
 
         else
-            pOverlapped->InternalHigh = marketplaceCount;
+            pOverlapped->InternalHigh = count;
 
-        marketplaceEnumerate += marketplaceCount;
+        marketplaceEnumerate += count;
     }
 
     if (async == FALSE)
@@ -2410,10 +2415,24 @@ HANDLE WINAPI XNotifyCreateListener(ULONGLONG qwAreas)
 
     g_dwFakeListener = CreateMutex(NULL, NULL, NULL);
 
-    g_listener[g_dwListener].id = g_dwFakeListener;
-    g_listener[g_dwListener].area = (DWORD)qwAreas;
-    g_listener[g_dwListener].print = 0;
-    g_dwListener++;
+    // the handle of a listener the game closed can come back, its entry is used again
+    int entry = 0;
+    while (entry < g_dwListener && g_listener[entry].id != g_dwFakeListener)
+        entry++;
+
+    if (entry == _countof(g_listener))
+    {
+        TRACE("- ERROR: too many listeners");
+
+        CloseHandle(g_dwFakeListener);
+        return NULL;
+    }
+
+    g_listener[entry].id = g_dwFakeListener;
+    g_listener[entry].area = (DWORD)qwAreas;
+    g_listener[entry].print = 0;
+    if (entry == g_dwListener)
+        g_dwListener++;
 
     SetEvent(g_dwFakeListener);
 
@@ -3529,11 +3548,13 @@ DWORD WINAPI XStorageDownloadToMemory(DWORD dwUserIndex, const WCHAR *wszServerP
     {
         TRACE("- ERROR_INSUFFICIENT_BUFFER = %X", ftell(fp));
 
+        fclose(fp);
         return ERROR_INSUFFICIENT_BUFFER;
     }
 
     fseek(fp, 0, SEEK_SET);
     fread((void *)pbBuffer, 1, size, fp);
+    fclose(fp);
 
     pResults->dwBytesTotal = size;
     memcpy(&pResults->xuidOwner, &xFakeXuid[dwUserIndex], sizeof(xFakeXuid[dwUserIndex]));
@@ -4297,6 +4318,7 @@ DWORD WINAPI XShowMessageBoxUI(DWORD dwUserIndex, LPCWSTR wszTitle, LPCWSTR wszT
     keydata.wszTitleText = wszTitle;
     keydata.wszButtons = pwszButtons;
     keydata.dwButtons = cButtons;
+    keydata.ret = dwFocusButton; // there is no dialog for other button counts
 
     if (cButtons == 1)
         DialogBoxParam(hm, MAKEINTRESOURCE(IDD_XSHOWMESSAGEBOXUI_1), hGameWnd, MyDlgProc_MessageBoxUI, (LPARAM)&keydata);
@@ -4313,6 +4335,8 @@ DWORD WINAPI XShowMessageBoxUI(DWORD dwUserIndex, LPCWSTR wszTitle, LPCWSTR wszT
     {
         pOverlapped->InternalLow = ERROR_SUCCESS;
         pOverlapped->dwExtendedError = ERROR_SUCCESS;
+
+        Check_Overlapped(pOverlapped);
 
         return ERROR_IO_PENDING;
     }

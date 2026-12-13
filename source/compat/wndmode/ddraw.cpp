@@ -16,13 +16,21 @@ namespace wndmode
     namespace
     {
         // ---- vtable slots
-        enum { DD_QueryInterface = 0, DD_CreateClipper = 4, DD_CreatePalette = 5, DD_CreateSurface = 6, DD_GetDisplayMode = 12, DD_Initialize = 18,
+        enum { DD_QueryInterface = 0, DD_AddRef = 1, DD_Release = 2, DD_CreateClipper = 4, DD_CreatePalette = 5, DD_CreateSurface = 6, DD_GetDisplayMode = 12, DD_Initialize = 18,
                DD_RestoreDisplayMode = 19, DD_SetCooperativeLevel = 20, DD_SetDisplayMode = 21, DD_WaitForVerticalBlank = 22 };
         enum { S_QueryInterface = 0, S_AddRef = 1, S_Release = 2, S_Blt = 5, S_BltFast = 7, S_Flip = 11, S_GetAttachedSurface = 12, S_GetCaps = 14,
                S_GetClipper = 15, S_GetDC = 17, S_GetSurfaceDesc = 22, S_IsLost = 24, S_Lock = 25, S_ReleaseDC = 26, S_Restore = 27, S_SetClipper = 28,
                S_SetPalette = 31, S_Unlock = 32 };
         enum { P_GetEntries = 4, P_SetEntries = 6 };
         enum { C_SetHWnd = 8 };
+
+        // The interfaces the game holds on one DirectDraw object. Each has its own reference count.
+        struct DDObject
+        {
+            std::vector<void*> interfaces;
+            bool setMode = false; // the emulated display mode is this object's
+            bool primary = false; // it created the primary
+        };
 
         struct Emulation
         {
@@ -35,7 +43,8 @@ namespace wndmode
             bool realModeChanged = false;    // UseDDrawColorEmulate=0 changed the real colour depth
             int desktopBpp = 0;
             // primary surface emulation
-            void* dd = nullptr;              // DirectDraw interface that created the primary
+            std::vector<DDObject> objects;
+            void* dd = nullptr;              // DirectDraw interface of the object that created the primary
             void* realPrimary = nullptr;     // real primary (presents into the window)
             void* clipper = nullptr;
             std::vector<void*> fake;         // interface pointers of the fake primary
@@ -449,7 +458,11 @@ namespace wndmode
             {
                 // emulated flip: copy the back buffer to the front
                 void* back = target ? target : g.backBuffer;
+                void* attached = nullptr; // back buffer of a chain the driver accepted
+                DDSCAPS2 caps{ DDSCAPS_BACKBUFFER };
+                if (!back && SUCCEEDED(OrigCall<HRESULT>(s, S_GetAttachedSurface, (LPDDSCAPS)&caps, &attached))) back = attached;
                 if (back) hr = OrigCall<HRESULT>(s, S_Blt, (LPRECT) nullptr, back, (LPRECT) nullptr, (DWORD)DDBLT_WAIT, (LPDDBLTFX) nullptr);
+                if (attached) OrigCall<ULONG>(attached, S_Release);
             }
             else
                 hr = OrigCall<HRESULT>(s, S_Flip, target, flags & ~DDFLIP_WAIT);
@@ -569,13 +582,90 @@ namespace wndmode
 
         // ---- DirectDraw hooks
 
-        void PatchDD(void* dd, int tag);
+        void RestoreRealMode()
+        {
+            if (!g.realModeChanged) return;
+            g.realModeChanged = false;
+            RealChangeDisplaySettings(nullptr, 0);
+        }
+
+        void PatchDD(void* dd, int tag, void* from = nullptr);
+
+        DDObject* FindObject(void* dd)
+        {
+            for (auto& o : g.objects)
+                if (std::find(o.interfaces.begin(), o.interfaces.end(), dd) != o.interfaces.end()) return &o;
+            return nullptr;
+        }
+
+        // from: the interface dd was queried from, null for a new object
+        void TrackDD(void* dd, void* from)
+        {
+            ScopedCs lock(g.cs);
+            DDObject* known = FindObject(dd);
+            DDObject* o = from ? FindObject(from) : nullptr;
+            if (known && known == o) return;
+            if (known) std::erase(known->interfaces, dd); // the address was used by an object that is gone
+            if (o) o->interfaces.push_back(dd);
+            else g.objects.push_back({ { dd } });
+        }
+
+        // The last reference to an interface was released. The object dies with its last interface and takes
+        // the surfaces and clippers created from IDirectDraw and IDirectDraw2 with it, so they are not released here.
+        void InterfaceGone(void* dd)
+        {
+            DDObject* o = FindObject(dd);
+            if (!o) return;
+            std::erase(o->interfaces, dd);
+            if (!o->interfaces.empty())
+            {
+                if (g.dd == dd) g.dd = o->interfaces.front();
+                return;
+            }
+            if (o->primary)
+            {
+                AcquireSRWLockExclusive(&g_fakeLock);
+                g.fake.clear();
+                ReleaseSRWLockExclusive(&g_fakeLock);
+                g.backBuffer = g.defaultPalette = g.clipper = g.realPrimary = g.palette = g.dd = nullptr;
+                g.ownBackBuffer = g.dirty = false;
+                g.locks = 0;
+            }
+            if (o->setMode && g.modeSet) // DirectDraw restores the display mode
+            {
+                g.modeSet = false;
+                ClearEmulatedMode();
+            }
+            g.objects.erase(g.objects.begin() + (o - g.objects.data()));
+        }
+
+        ULONG STDMETHODCALLTYPE DD_ReleaseHook(void* dd)
+        {
+            OrigCall<ULONG>(dd, DD_AddRef);
+            if (OrigCall<ULONG>(dd, DD_Release) > 1) return OrigCall<ULONG>(dd, DD_Release);
+            bool hadMode, hasMode;
+            ULONG r;
+            {
+                ScopedCs lock(g.cs); // no catch-up present on surfaces that die with the object
+                hadMode = g.modeSet;
+                r = OrigCall<ULONG>(dd, DD_Release);
+                if (r == 0) InterfaceGone(dd);
+                hasMode = g.modeSet;
+            }
+            if (hadMode && !hasMode) RestoreRealMode(); // sends messages to other threads' windows
+            return r;
+        }
 
         HRESULT STDMETHODCALLTYPE DD_QueryInterfaceHook(void* dd, REFIID iid, void** out)
         {
             HRESULT hr = OrigCall<HRESULT>(dd, DD_QueryInterface, &iid, out);
-            if (SUCCEEDED(hr) && out && *out)
-                if (int tag = DDTagForIid(iid)) PatchDD(*out, tag);
+            if (FAILED(hr) || !out || !*out) return hr;
+            if (int tag = DDTagForIid(iid)) PatchDD(*out, tag, dd);
+            else if (IsEqualGUID(iid, IID_IUnknown))
+            {
+                PatchVtable(*out, DD_Release, (void*)DD_ReleaseHook); // it keeps the object alive too
+                TrackDD(*out, dd);
+            }
             return hr;
         }
 
@@ -602,10 +692,12 @@ namespace wndmode
         }
 
         // returns true if the mode change is emulated (no real change)
-        bool EmulateMode(int w, int h, int bpp)
+        bool EmulateMode(void* dd, int w, int h, int bpp)
         {
             {
                 ScopedCs lock(g.cs);
+                for (auto& o : g.objects) o.setMode = false;
+                if (auto o = FindObject(dd)) o->setMode = true;
                 g.modeSet = true;
                 g.width = w, g.height = h, g.bpp = bpp;
                 if (!g.desktopBpp) g.desktopBpp = DesktopBpp();
@@ -634,22 +726,15 @@ namespace wndmode
 
         HRESULT STDMETHODCALLTYPE DD_SetDisplayMode1Hook(void* dd, DWORD w, DWORD h, DWORD bpp)
         {
-            if (EmulateMode((int)w, (int)h, (int)bpp)) return DD_OK;
+            if (EmulateMode(dd, (int)w, (int)h, (int)bpp)) return DD_OK;
             // only the colour depth is changed, at desktop resolution
             return RealModeChanged(OrigCall<HRESULT>(dd, DD_SetDisplayMode, (DWORD)RealSystemMetrics(SM_CXSCREEN), (DWORD)RealSystemMetrics(SM_CYSCREEN), bpp));
         }
 
         HRESULT STDMETHODCALLTYPE DD_SetDisplayMode2Hook(void* dd, DWORD w, DWORD h, DWORD bpp, DWORD refresh, DWORD flags)
         {
-            if (EmulateMode((int)w, (int)h, (int)bpp)) return DD_OK;
+            if (EmulateMode(dd, (int)w, (int)h, (int)bpp)) return DD_OK;
             return RealModeChanged(OrigCall<HRESULT>(dd, DD_SetDisplayMode, (DWORD)RealSystemMetrics(SM_CXSCREEN), (DWORD)RealSystemMetrics(SM_CYSCREEN), bpp, (DWORD)0, flags));
-        }
-
-        void RestoreRealMode()
-        {
-            if (!g.realModeChanged) return;
-            g.realModeChanged = false;
-            RealChangeDisplaySettings(nullptr, 0);
         }
 
         HRESULT STDMETHODCALLTYPE DD_RestoreDisplayModeHook(void* dd)
@@ -767,6 +852,8 @@ namespace wndmode
             PatchSurface(surface, tag);
             AddFake(surface);
             g.dd = dd;
+            for (auto& o : g.objects) o.primary = false;
+            if (auto o = FindObject(dd)) o->primary = true;
 
             if (bpp == 8)
             {
@@ -821,10 +908,12 @@ namespace wndmode
             return hr;
         }
 
-        void PatchDD(void* dd, int tag)
+        void PatchDD(void* dd, int tag, void* from)
         {
+            TrackDD(dd, from);
             SetVtableTag(dd, tag);
             PatchVtable(dd, DD_QueryInterface, (void*)DD_QueryInterfaceHook);
+            PatchVtable(dd, DD_Release, (void*)DD_ReleaseHook);
             PatchVtable(dd, DD_CreatePalette, (void*)DD_CreatePaletteHook);
             PatchVtable(dd, DD_CreateSurface, (void*)DD_CreateSurfaceHook);
             PatchVtable(dd, DD_GetDisplayMode, (void*)DD_GetDisplayModeHook);

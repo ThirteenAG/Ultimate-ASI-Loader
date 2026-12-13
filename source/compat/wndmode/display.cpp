@@ -52,6 +52,28 @@ namespace wndmode
                 *out = DISP_CHANGE_SUCCESSFUL;
                 return true;
             }
+            constexpr DWORD kPartial = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
+            if (hasMode && (fields & (kPartial | DM_DISPLAYFREQUENCY)))
+            {
+                // only part of the mode, e.g. the colour depth: the rest stays as it is
+                if (fields & kPartial)
+                {
+                    int w, h, depth;
+                    if (!GetEmulatedMode(w, h, depth)) w = RealSystemMetrics(SM_CXSCREEN), h = RealSystemMetrics(SM_CYSCREEN), depth = 0;
+                    if (fields & DM_PELSWIDTH) w = (int)width;
+                    if (fields & DM_PELSHEIGHT) h = (int)height;
+                    if (fields & DM_BITSPERPEL) depth = (int)bpp;
+                    SetEmulatedMode(w, h, depth);
+                    if (hwnd && (fields & (DM_PELSWIDTH | DM_PELSHEIGHT)))
+                    {
+                        SubclassWindow(hwnd);
+                        SetMainWindow(hwnd, w, h);
+                    }
+                    PostDisplayChange(hwnd, w, h, depth ? depth : 32);
+                }
+                *out = DISP_CHANGE_SUCCESSFUL;
+                return true;
+            }
             if (!hasMode) // restore the registry mode: nothing was changed
             {
                 ClearEmulatedMode();

@@ -73,9 +73,10 @@ namespace wndmode
             ClipCursor(&r);
         }
 
-        BOOL CALLBACK FirstIcon(HMODULE, LPCWSTR, LPWSTR name, LONG_PTR param)
+        // a string name is only valid during the callback, so the icon is loaded here
+        BOOL CALLBACK FirstIcon(HMODULE exe, LPCWSTR, LPWSTR name, LONG_PTR param)
         {
-            *(LPWSTR*)param = name;
+            *(HICON*)param = LoadIconW(exe, name);
             return FALSE;
         }
 
@@ -85,11 +86,9 @@ namespace wndmode
             HICON cur = (HICON)GetClassLongPtrW(hwnd, GCLP_HICON);
             if (cur && cur != LoadIconW(nullptr, IDI_APPLICATION) && cur != LoadIconW(nullptr, IDI_WINLOGO))
                 return;
-            HMODULE exe = GetModuleHandleW(nullptr);
-            LPWSTR name = nullptr;
-            EnumResourceNamesW(exe, RT_GROUP_ICON, FirstIcon, (LONG_PTR)&name);
-            if (!name) return;
-            if (HICON icon = LoadIconW(exe, name))
+            HICON icon = nullptr;
+            EnumResourceNamesW(GetModuleHandleW(nullptr), RT_GROUP_ICON, FirstIcon, (LONG_PTR)&icon);
+            if (icon)
             {
                 SetClassLongPtrW(hwnd, GCLP_HICON, (LONG_PTR)icon);
                 SetClassLongPtrW(hwnd, GCLP_HICONSM, (LONG_PTR)icon);
@@ -249,7 +248,8 @@ namespace wndmode
                 }
                 if (g_cfg.UseBackgroundPriority)
                     SetPriorityClass(GetCurrentProcess(), active ? NORMAL_PRIORITY_CLASS : IDLE_PRIORITY_CLASS);
-                if (g_cfg.UseBackgroundResize && hwnd == g_main && g_width > 0 && g_height > 0)
+                // resizing restores a minimised window, which would undo the minimise that deactivated it
+                if (g_cfg.UseBackgroundResize && hwnd == g_main && g_width > 0 && g_height > 0 && (active || !IsIconic(hwnd)))
                     AdjustWindow(hwnd, active ? g_width : g_width / 2, active ? g_height : g_height / 2, false);
                 if (g_cfg.UseForegroundControl && !active)
                     return Def(s, hwnd, msg, wp, lp); // the game never learns it lost focus
@@ -446,6 +446,9 @@ namespace wndmode
     void SetMainWindow(HWND hwnd, int width, int height, HMONITOR monitor)
     {
         if (!hwnd || !IsWindow(hwnd)) return;
+        // A new window may have been activated before it was subclassed. Without this it would keep the
+        // inactive state the previous window left behind, and get no input.
+        if (hwnd != g_main && OwnWindow(RealForeground())) g_active = true;
         Lock();
         if (monitor) g_monitor = monitor;
         else if (g_main != hwnd) g_monitor = nullptr;
@@ -493,9 +496,10 @@ namespace wndmode
 
     void FpsAttach(Fps& fps, HWND hwnd)
     {
-        fps.hwnd = hwnd;
         fps.frames = 0;
         fps.last = RealTickCount();
+        if (hwnd == fps.hwnd) return; // its title already carries our frame rate
+        fps.hwnd = hwnd;
         fps.title[0] = 0;
         if (hwnd) InternalGetWindowText(hwnd, fps.title, (int)std::size(fps.title));
     }

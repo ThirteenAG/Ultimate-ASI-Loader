@@ -44,6 +44,8 @@ namespace wndmode
         Fps g_fps;
         volatile bool g_forced = false; // a device was forced into windowed mode
         volatile bool g_wait8 = false;  // D3D8 device that needs vsync but cannot use COPY_VSYNC
+        void* g_forcedDevice = nullptr; // the device that was forced last
+        bool g_leftFullscreen = false;  // the game switched it to windowed mode itself
 
         template<class R, class... A>
         R Call(void* obj, int slot, A... a)
@@ -75,11 +77,24 @@ namespace wndmode
             if (!hwnd) return;
             g_forced = true;
             SetEmulatedMode((int)w, (int)h, BitsOf(format));
-            // a Reset to the same size (after every Alt+Tab) leaves the window alone
-            if (hwnd == MainWindow() && (int)w == MainWidth() && (int)h == MainHeight()) return;
+            // a Reset to the same size (after every Alt+Tab) leaves the window alone, unless the game
+            // restyled it for its own windowed mode in between
+            bool restyled = g_leftFullscreen;
+            g_leftFullscreen = false;
+            if (!restyled && hwnd == MainWindow() && (int)w == MainWidth() && (int)h == MainHeight()) return;
             SubclassWindow(hwnd);
             SetMainWindow(hwnd, (int)w, (int)h, monitor);
             FpsAttach(g_fps, hwnd);
+        }
+
+        // The game reset its fullscreen device to windowed mode: it sees the real screen again.
+        void LeaveFullscreen(void* dev)
+        {
+            if (dev != g_forcedDevice) return; // always windowed, nothing was emulated for it
+            g_forcedDevice = nullptr;
+            g_forced = g_wait8 = false;
+            g_leftFullscreen = true;
+            ClearEmulatedMode();
         }
 
         // values Direct3D filled in (a size of 0 means "the client area") go back to the game
@@ -160,6 +175,13 @@ namespace wndmode
             return fixed;
         }
 
+        void AfterReset9(void* dev, D3DPRESENT_PARAMETERS& game, const D3DPRESENT_PARAMETERS& used, bool fixed)
+        {
+            if (!fixed) return LeaveFullscreen(dev);
+            g_forcedDevice = dev;
+            CopyBack(game, used);
+        }
+
         HRESULT STDMETHODCALLTYPE D9_Present(IDirect3DDevice9* dev, const RECT* s, const RECT* d, HWND w, const RGNDATA* r)
         {
             FpsTick(g_fps);
@@ -178,8 +200,8 @@ namespace wndmode
             DeviceChangeScope quiet;
             D3DPRESENT_PARAMETERS copy = *pp;
             bool fixed = FixDevice9(dev, *pp, copy);
-            HRESULT hr = OrigMethod(dev, DEV9_Reset, D9_Reset)(dev, &copy);
-            if (fixed && SUCCEEDED(hr)) CopyBack(*pp, copy);
+            HRESULT hr = OrigMethod(dev, DEV9_Reset, D9_Reset)(dev, fixed ? &copy : pp);
+            if (SUCCEEDED(hr)) AfterReset9(dev, *pp, copy, fixed);
             return hr;
         }
 
@@ -190,8 +212,8 @@ namespace wndmode
             D3DPRESENT_PARAMETERS copy = *pp;
             bool fixed = FixDevice9(dev, *pp, copy);
             if (fixed) mode = nullptr; // windowed devices take no fullscreen display mode
-            HRESULT hr = OrigMethod(dev, DEV9EX_ResetEx, D9_ResetEx)(dev, &copy, mode);
-            if (fixed && SUCCEEDED(hr)) CopyBack(*pp, copy);
+            HRESULT hr = OrigMethod(dev, DEV9EX_ResetEx, D9_ResetEx)(dev, fixed ? &copy : pp, mode);
+            if (SUCCEEDED(hr)) AfterReset9(dev, *pp, copy, fixed);
             return hr;
         }
 
@@ -203,9 +225,11 @@ namespace wndmode
             dev->GetCreationParameters(&cp);
             IDirect3D9* d3d = nullptr;
             dev->GetDirect3D(&d3d);
-            FixPP9(copy, d3d, cp.AdapterOrdinal, cp.DeviceType);
+            bool fixed = FixPP9(copy, d3d, cp.AdapterOrdinal, cp.DeviceType);
             if (d3d) d3d->Release();
-            return OrigMethod(dev, DEV9_CreateAdditionalSwapChain, D9_CreateAdditionalSwapChain)(dev, &copy, out);
+            HRESULT hr = OrigMethod(dev, DEV9_CreateAdditionalSwapChain, D9_CreateAdditionalSwapChain)(dev, fixed ? &copy : pp, out);
+            if (fixed && SUCCEEDED(hr)) CopyBack(*pp, copy);
+            return hr;
         }
 
         // In windowed mode the front buffer is the whole desktop; games pass a
@@ -262,11 +286,15 @@ namespace wndmode
             bool fixed = FixPP9(copy, d3d, adapter, type);
             if (fixed)
                 TakeWindow(TargetWindow(focus, copy.hDeviceWindow), copy.BackBufferWidth, copy.BackBufferHeight, pp->BackBufferFormat, d3d->GetAdapterMonitor(adapter));
-            HRESULT hr = orig(d3d, adapter, type, focus, flags, &copy, out);
+            HRESULT hr = orig(d3d, adapter, type, focus, flags, fixed ? &copy : pp, out);
             if (SUCCEEDED(hr) && out && *out)
             {
                 PatchDevice9(*out, false);
-                if (fixed) CopyBack(*pp, copy);
+                if (fixed)
+                {
+                    g_forcedDevice = *out;
+                    CopyBack(*pp, copy);
+                }
             }
             return hr;
         }
@@ -283,11 +311,15 @@ namespace wndmode
                 mode = nullptr;
                 TakeWindow(TargetWindow(focus, copy.hDeviceWindow), copy.BackBufferWidth, copy.BackBufferHeight, pp->BackBufferFormat, d3d->GetAdapterMonitor(adapter));
             }
-            HRESULT hr = orig(d3d, adapter, type, focus, flags, &copy, mode, out);
+            HRESULT hr = orig(d3d, adapter, type, focus, flags, fixed ? &copy : pp, mode, out);
             if (SUCCEEDED(hr) && out && *out)
             {
                 PatchDevice9(*out, true);
-                if (fixed) CopyBack(*pp, copy);
+                if (fixed)
+                {
+                    g_forcedDevice = *out;
+                    CopyBack(*pp, copy);
+                }
             }
             return hr;
         }
@@ -389,12 +421,16 @@ namespace wndmode
             if (fixed)
                 TakeWindow(TargetWindow(info.cp.hFocusWindow, copy.hDeviceWindow), copy.BackBufferWidth, copy.BackBufferHeight, pp->BackBufferFormat,
                            info.d3d ? Call<HMONITOR>(info.d3d, D3D8_GetAdapterMonitor, info.cp.AdapterOrdinal) : nullptr);
-            HRESULT hr = Orig<decltype(&D8_Reset)>(dev, DEV8_Reset)(dev, &copy);
-            if (fixed && SUCCEEDED(hr))
+            HRESULT hr = Orig<decltype(&D8_Reset)>(dev, DEV8_Reset)(dev, fixed ? &copy : pp);
+            if (FAILED(hr)) return hr;
+            if (fixed)
             {
+                g_forcedDevice = dev;
                 g_wait8 = wait;
                 CopyBack(*pp, copy);
             }
+            else
+                LeaveFullscreen(dev);
             return hr;
         }
 
@@ -403,8 +439,10 @@ namespace wndmode
             if (!pp) return Orig<decltype(&D8_CreateAdditionalSwapChain)>(dev, DEV8_CreateAdditionalSwapChain)(dev, pp, out);
             PP8 copy = *pp;
             Device8Info info(dev);
-            FixPP8(copy, info.d3d, info.cp.AdapterOrdinal, info.cp.DeviceType);
-            return Orig<decltype(&D8_CreateAdditionalSwapChain)>(dev, DEV8_CreateAdditionalSwapChain)(dev, &copy, out);
+            bool fixed = FixPP8(copy, info.d3d, info.cp.AdapterOrdinal, info.cp.DeviceType);
+            HRESULT hr = Orig<decltype(&D8_CreateAdditionalSwapChain)>(dev, DEV8_CreateAdditionalSwapChain)(dev, fixed ? &copy : pp, out);
+            if (fixed && SUCCEEDED(hr)) CopyBack(*pp, copy);
+            return hr;
         }
 
         HRESULT STDMETHODCALLTYPE D8_GetFrontBuffer(void* dev, void* dest)
@@ -448,11 +486,12 @@ namespace wndmode
             if (fixed)
                 TakeWindow(TargetWindow(focus, copy.hDeviceWindow), copy.BackBufferWidth, copy.BackBufferHeight, pp->BackBufferFormat,
                            Call<HMONITOR>(d3d, D3D8_GetAdapterMonitor, adapter));
-            HRESULT hr = orig(d3d, adapter, type, focus, flags, &copy, out);
+            HRESULT hr = orig(d3d, adapter, type, focus, flags, fixed ? &copy : pp, out);
             if (SUCCEEDED(hr) && out && *out)
             {
                 if (fixed)
                 {
+                    g_forcedDevice = *out;
                     g_wait8 = wait;
                     CopyBack(*pp, copy);
                 }

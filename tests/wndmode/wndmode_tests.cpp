@@ -292,6 +292,12 @@ namespace child
             hr = dev->ResetEx(&pp, &mode);
             Check(SUCCEEDED(hr), "ResetEx to fullscreen works", "hr=" + Str(hr));
             CheckWindowed(hwnd, 800, 600);
+            CheckReportedScreen(800, 600, "the game sees an 800x600 screen after ResetEx");
+            pp = FullscreenPP(hwnd, 640, 480);
+            hr = dev->Reset(&pp);
+            Check(SUCCEEDED(hr), "Reset to fullscreen works on a 9Ex device", "hr=" + Str(hr));
+            CheckWindowed(hwnd, 640, 480);
+            CheckReportedScreen(640, 480, "the game sees a 640x480 screen after Reset");
             dev->Release();
         }
         d3d->Release();
@@ -320,7 +326,16 @@ namespace child
         Check(SUCCEEDED(hr) && dev, "a fullscreen Direct3D 8 device is created (windowed)");
         CheckWindowed(hwnd, 640, 480);
         CheckDesktopUnchanged(before);
-        if (dev) ((ULONG(WINAPI*)(void*))(*(void***)dev)[2])(dev);
+        if (dev)
+        {
+            CheckReportedScreen(640, 480, "the game sees a 640x480 screen");
+            using Reset = HRESULT(WINAPI*)(void*, PP8*);
+            PP8 windowed{ 0, 0, 22, 1, 0, 1, hwnd, TRUE, FALSE, 0, 0, 0, 0 };
+            hr = ((Reset)(*(void***)dev)[14])(dev, &windowed);
+            Check(SUCCEEDED(hr), "the game switches to windowed mode", "hr=" + Str(hr));
+            CheckReportedScreen(before.dmPelsWidth, before.dmPelsHeight, "and sees the real screen again");
+            ((ULONG(WINAPI*)(void*))(*(void***)dev)[2])(dev);
+        }
         ((ULONG(WINAPI*)(void*))vt[2])(d3d);
     }
 
@@ -358,6 +373,14 @@ namespace child
               "after restoring, the real screen is reported again", Str(GetSystemMetrics(SM_CXSCREEN)) + "x" + Str(GetSystemMetrics(SM_CYSCREEN)));
         Check(ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, CDS_FULLSCREEN, nullptr) == DISP_CHANGE_SUCCESSFUL, "CDS_FULLSCREEN with a NULL mode does not crash");
         Check(ChangeDisplaySettingsA(&dm, CDS_TEST) == DISP_CHANGE_SUCCESSFUL, "CDS_TEST succeeds");
+
+        // only the colour depth. No real display has this one, so a real change would fail.
+        dm.dmBitsPerPel = 13;
+        dm.dmFields = DM_BITSPERPEL;
+        Check(ChangeDisplaySettingsA(&dm, CDS_FULLSCREEN) == DISP_CHANGE_SUCCESSFUL, "changing only the colour depth is emulated too");
+        EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &cur);
+        Check(cur.dmBitsPerPel == 13 && (int)cur.dmPelsWidth == wndmode::RealSystemMetrics(SM_CXSCREEN), "the depth is reported, the size stays",
+              Str(cur.dmPelsWidth) + "x" + Str(cur.dmPelsHeight) + "x" + Str(cur.dmBitsPerPel));
         CheckDesktopUnchanged(before);
     }
 
@@ -580,6 +603,19 @@ namespace child
         wchar_t title[256];
         GetWindowTextW(hwnd, title, 256);
         Check(wcsstr(title, L"fps)") != nullptr, "the window title shows the frame rate", ut::narrow(title));
+
+        auto pp = FullscreenPP(hwnd, 800, 600);
+        dev->Reset(&pp);
+        end = GetTickCount64() + 1500;
+        while (GetTickCount64() < end)
+        {
+            dev->Present(nullptr, nullptr, nullptr, nullptr);
+            Pump();
+            Sleep(10);
+        }
+        GetWindowTextW(hwnd, title, 256);
+        const wchar_t* fps = wcsstr(title, L"fps)");
+        Check(fps && !wcsstr(fps + 1, L"fps)"), "once, also after Reset", ut::narrow(title));
         dev->Release();
         d3d->Release();
     }
@@ -602,6 +638,275 @@ namespace child
         di->Release();
     }
 
+    // --- unloading, window changes
+
+    // Games probe d3d8.dll or ddraw.dll, unload it and load it again for real.
+    void ScenarioReload()
+    {
+        for (int i = 0; i < 2; ++i)
+        {
+            HMODULE d3d8 = LoadLibraryW(L"d3d8.dll");
+            if (!d3d8) Skip("d3d8.dll not available");
+            auto create = (void*(WINAPI*)(UINT))GetProcAddress(d3d8, "Direct3DCreate8");
+            Check(IsDetoured((void*)create), i ? "Direct3DCreate8 is hooked again after d3d8.dll was reloaded" : "Direct3DCreate8 is hooked");
+            void* d3d = create ? create(220) : nullptr;
+            if (!d3d) Skip("Direct3DCreate8 failed");
+            void** vt = *(void***)d3d;
+            Check(InThisModule(vt[15]), i ? "IDirect3D8::CreateDevice is patched again after d3d8.dll was reloaded" : "IDirect3D8::CreateDevice is patched");
+            ((ULONG(WINAPI*)(void*))vt[2])(d3d);
+            FreeLibrary(d3d8);
+            if (GetModuleHandleW(L"d3d8.dll")) Skip("something keeps d3d8.dll loaded");
+        }
+    }
+
+    LONG FakeMode(int w, int h)
+    {
+        DEVMODEA dm{ .dmSize = sizeof(DEVMODEA) };
+        dm.dmPelsWidth = w;
+        dm.dmPelsHeight = h;
+        dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+        return ChangeDisplaySettingsA(&dm, CDS_FULLSCREEN);
+    }
+
+    // The first window goes away while inactive, the next one is activated before it is the game window.
+    void ScenarioRecreate()
+    {
+        HWND first = MakeWindow();
+        FakeMode(640, 480);
+        Pump();
+        SendMessageW(first, WM_ACTIVATEAPP, FALSE, 0);
+        Check(!wndmode::IsAppActive(), "the game is inactive when its window is");
+        DestroyWindow(first);
+        Pump();
+        HWND second = MakeWindow();
+        Pump();
+        if (GetForegroundWindow() != second) Skip("the window does not get the focus");
+        FakeMode(800, 600);
+        Check(wndmode::MainWindow() == second, "the new window is the game window");
+        Check(wndmode::IsAppActive(), "a recreated window that has the focus gets input");
+    }
+
+    void ScenarioBackgroundResize()
+    {
+        HWND hwnd = MakeWindow();
+        FakeMode(640, 480);
+        Pump();
+        if (GetForegroundWindow() != hwnd) Skip("the window does not get the focus");
+        ShowWindow(hwnd, SW_MINIMIZE);
+        Pump();
+        Check(IsIconic(hwnd) != FALSE, "the window can be minimised");
+        ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+        auto sz = ClientSize(hwnd);
+        Check(sz.cx == 640 && sz.cy == 480, "and has its full size when it is restored", Str(sz.cx) + "x" + Str(sz.cy));
+    }
+
+    // --- Direct3D 9, games that also run windowed
+
+    void ScenarioD3D9Windowed()
+    {
+        HWND hwnd = MakeWindow();
+        IDirect3D9* d3d = Direct3DCreate9(D3D_SDK_VERSION);
+        if (!d3d) Skip("Direct3DCreate9 failed");
+        const int cx = GetSystemMetrics(SM_CXSCREEN), cy = GetSystemMetrics(SM_CYSCREEN);
+
+        // Direct3D fills in the size and format of a windowed back buffer
+        D3DPRESENT_PARAMETERS pp{};
+        pp.Windowed = TRUE;
+        pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+        pp.hDeviceWindow = hwnd;
+        IDirect3DDevice9* dev = nullptr;
+        HRESULT hr = d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hwnd, D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, &dev);
+        if (FAILED(hr)) Skip("no Direct3D 9 HAL device");
+        auto filled = [](const D3DPRESENT_PARAMETERS& p) { return p.BackBufferWidth == 640 && p.BackBufferHeight == 480 && p.BackBufferFormat != D3DFMT_UNKNOWN; };
+        auto what = [](const D3DPRESENT_PARAMETERS& p) { return Str(p.BackBufferWidth) + "x" + Str(p.BackBufferHeight) + ", format " + Str(p.BackBufferFormat); };
+        Check(filled(pp), "a windowed game gets the back buffer size and format from CreateDevice", what(pp));
+        Check((GetWindowLongW(hwnd, GWL_STYLE) & WS_POPUP) != 0, "its window is left alone");
+        CheckReportedScreen(cx, cy, "it sees the real screen");
+
+        D3DPRESENT_PARAMETERS windowed{};
+        windowed.Windowed = TRUE;
+        windowed.SwapEffect = D3DSWAPEFFECT_DISCARD;
+        windowed.hDeviceWindow = hwnd;
+        pp = windowed;
+        hr = dev->Reset(&pp);
+        Check(SUCCEEDED(hr) && filled(pp), "and from Reset", what(pp));
+        IDirect3DSwapChain9* sc = nullptr;
+        pp = windowed;
+        hr = dev->CreateAdditionalSwapChain(&pp, &sc);
+        Check(SUCCEEDED(hr) && filled(pp), "and from CreateAdditionalSwapChain", what(pp));
+        if (sc) sc->Release();
+        CheckReportedScreen(cx, cy, "a Reset of a windowed device leaves the reported screen alone");
+
+        pp = FullscreenPP(hwnd, 800, 600);
+        Check(SUCCEEDED(dev->Reset(&pp)), "the game switches to fullscreen");
+        CheckWindowed(hwnd, 800, 600);
+        CheckReportedScreen(800, 600, "and sees an 800x600 screen");
+
+        // back to windowed mode: the game styles and sizes its window itself
+        SetWindowLongW(hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+        SetWindowPos(hwnd, nullptr, 50, 50, 500, 400, SWP_FRAMECHANGED | SWP_NOZORDER);
+        pp = windowed;
+        Check(SUCCEEDED(dev->Reset(&pp)), "the game switches to windowed mode");
+        CheckReportedScreen(cx, cy, "and sees the real screen again");
+
+        pp = FullscreenPP(hwnd, 800, 600);
+        Check(SUCCEEDED(dev->Reset(&pp)), "the game switches to the same fullscreen mode again");
+        CheckWindowed(hwnd, 800, 600);
+        CheckReportedScreen(800, 600, "and sees an 800x600 screen again");
+        dev->Release();
+        d3d->Release();
+    }
+
+    // --- DirectDraw, more ways games use it
+
+    IDirectDrawSurface* FlippingPrimary(IDirectDraw* dd, HWND hwnd, int bpp)
+    {
+        void** vt = *(void***)dd;
+        if (!InThisModule(vt[20]) || !InThisModule(vt[21])) { Check(false, "IDirectDraw SetCooperativeLevel/SetDisplayMode are patched"); ExitProcess(1); }
+        dd->SetCooperativeLevel(hwnd, DDSCL_FULLSCREEN | DDSCL_EXCLUSIVE);
+        dd->SetDisplayMode(640, 480, bpp);
+        DDSURFACEDESC sd{ sizeof(sd) };
+        sd.dwFlags = DDSD_CAPS | DDSD_BACKBUFFERCOUNT;
+        sd.ddsCaps.dwCaps = DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP | DDSCAPS_COMPLEX;
+        sd.dwBackBufferCount = 1;
+        IDirectDrawSurface* primary = nullptr;
+        HRESULT hr = dd->CreateSurface(&sd, &primary, nullptr);
+        Check(SUCCEEDED(hr) && primary, "a flipping primary surface is created", "hr=" + Str(hr));
+        if (!primary) ExitProcess(1);
+        return primary;
+    }
+
+    // Flip shows the back buffer, whether the driver flips or we copy
+    void ScenarioDDrawFlip()
+    {
+        HWND hwnd = MakeWindow();
+        IDirectDraw* dd = nullptr;
+        if (FAILED(DirectDrawCreate(nullptr, &dd, nullptr))) Skip("DirectDraw not available");
+        for (int bpp : { 16, 32 })
+        {
+            IDirectDrawSurface* primary = FlippingPrimary(dd, hwnd, bpp);
+            DDSCAPS caps{ DDSCAPS_BACKBUFFER };
+            IDirectDrawSurface* back = nullptr;
+            if (FAILED(primary->GetAttachedSurface(&caps, &back)) || !back) { Check(false, "the back buffer is attached"); ExitProcess(1); }
+            DWORD seen[2]{};
+            const DWORD colours[2] = { 0x1234, 0x2345 };
+            for (int i = 0; i < 2; ++i)
+            {
+                DDBLTFX fx{ sizeof(fx) };
+                fx.dwFillColor = colours[i];
+                back->Blt(nullptr, nullptr, nullptr, DDBLT_COLORFILL | DDBLT_WAIT, &fx);
+                Check(SUCCEEDED(primary->Flip(nullptr, DDFLIP_WAIT)), "Flip works");
+                DDSURFACEDESC lock{ sizeof(lock) };
+                if (SUCCEEDED(primary->Lock(nullptr, &lock, DDLOCK_WAIT | DDLOCK_READONLY, nullptr)))
+                {
+                    seen[i] = *(WORD*)lock.lpSurface;
+                    primary->Unlock(nullptr);
+                }
+            }
+            Check(seen[0] == colours[0] && seen[1] == colours[1], "the primary shows the back buffer after Flip",
+                  Str(bpp) + " bits: " + Str(seen[0]) + ", " + Str(seen[1]));
+            back->Release();
+            primary->Release();
+        }
+        dd->Release();
+    }
+
+    // An IDirectDraw object takes its surfaces with it. Games release it without releasing them first.
+    void ScenarioDDrawRelease()
+    {
+        HWND hwnd = MakeWindow();
+        const int cx = GetSystemMetrics(SM_CXSCREEN), cy = GetSystemMetrics(SM_CYSCREEN);
+        for (int i = 0; i < 2; ++i)
+        {
+            IDirectDraw* dd = nullptr;
+            if (FAILED(DirectDrawCreate(nullptr, &dd, nullptr))) Skip("DirectDraw not available");
+            IDirectDrawSurface* primary = FlippingPrimary(dd, hwnd, 16);
+            CheckReportedScreen(640, 480, "the game sees a 640x480 screen");
+
+            // the object stays alive through another interface
+            IDirectDraw2* dd2 = nullptr;
+            dd->QueryInterface(IID_IDirectDraw2, (void**)&dd2);
+            if (!dd2) { Check(false, "IDirectDraw2"); ExitProcess(1); }
+            Check(dd->Release() == 0, "the first interface is released");
+            bool flips = true;
+            for (int f = 0; f < 5; ++f) flips &= SUCCEEDED(primary->Flip(nullptr, DDFLIP_WAIT)); // waits for vertical blanks
+            Check(flips, "the primary still works with the object's other interface");
+            CheckReportedScreen(640, 480, "and the mode is still set");
+
+            DDSURFACEDESC lock{ sizeof(lock) };
+            if (SUCCEEDED(primary->Lock(nullptr, &lock, DDLOCK_WAIT, nullptr))) primary->Unlock(nullptr); // leaves a catch-up present pending
+            Check(dd2->Release() == 0, "the object is released before its primary");
+            Sleep(100);
+            Pump();
+            CheckReportedScreen(cx, cy, "the game sees the real screen again");
+        }
+    }
+
+    // Input from while the game was inactive is not delivered when it is active again.
+    void ScenarioDInputBuffered()
+    {
+        HWND hwnd = MakeWindow();
+        FakeMode(640, 480);
+        Pump();
+        IDirectInput8W* di = nullptr;
+        if (FAILED(DirectInput8Create(GetModuleHandleW(nullptr), DIRECTINPUT_VERSION, IID_IDirectInput8W, (void**)&di, nullptr))) Skip("DirectInput8 not available");
+        IDirectInputDevice8W* mouse = nullptr;
+        if (FAILED(di->CreateDevice(GUID_SysMouse, &mouse, nullptr))) Skip("no mouse device");
+        mouse->SetDataFormat(&c_dfDIMouse);
+        mouse->SetCooperativeLevel(hwnd, DISCL_BACKGROUND | DISCL_NONEXCLUSIVE);
+        DIPROPDWORD size{ { sizeof(size), sizeof(DIPROPHEADER), 0, DIPH_DEVICE }, 64 };
+        mouse->SetProperty(DIPROP_BUFFERSIZE, &size.diph);
+        mouse->Acquire();
+        auto move = [] {
+            INPUT in[2]{};
+            in[0].type = in[1].type = INPUT_MOUSE;
+            in[0].mi.dwFlags = in[1].mi.dwFlags = MOUSEEVENTF_MOVE;
+            in[0].mi.dx = 1; // and back
+            in[1].mi.dx = -1;
+            SendInput(2, in, sizeof(INPUT));
+            for (int i = 0; i < 10; ++i) { Pump(); Sleep(10); }
+        };
+        auto read = [&] {
+            DIDEVICEOBJECTDATA data[64];
+            DWORD n = 64;
+            return SUCCEEDED(mouse->GetDeviceData(sizeof(data[0]), data, &n, 0)) ? (int)n : -1;
+        };
+        read();
+        move();
+        int seen = read();
+        if (seen <= 0) Skip(("injected mouse input does not reach DirectInput (" + Str(seen) + ")").c_str());
+        SendMessageW(hwnd, WM_ACTIVATEAPP, FALSE, 0);
+        move();
+        Check(read() == 0, "an inactive game gets no input");
+        SendMessageW(hwnd, WM_ACTIVATEAPP, TRUE, 0);
+        int late = read();
+        Check(late == 0, "nor is it delivered when it is active again", Str(late));
+        mouse->Release();
+        di->Release();
+    }
+
+    void ScenarioDInputController()
+    {
+        HWND hwnd = MakeWindow();
+        FakeMode(640, 480);
+        Pump();
+        IDirectInput8W* di = nullptr;
+        if (FAILED(DirectInput8Create(GetModuleHandleW(nullptr), DIRECTINPUT_VERSION, IID_IDirectInput8W, (void**)&di, nullptr))) Skip("DirectInput8 not available");
+        GUID guid{};
+        di->EnumDevices(DI8DEVCLASS_GAMECTRL, [](LPCDIDEVICEINSTANCEW i, LPVOID p) -> BOOL { *(GUID*)p = i->guidInstance; return DIENUM_STOP; }, &guid, DIEDFL_ATTACHEDONLY);
+        IDirectInputDevice8W* pad = nullptr;
+        if (guid == GUID{} || FAILED(di->CreateDevice(guid, &pad, nullptr))) Skip("no game controller attached");
+        pad->SetDataFormat(&c_dfDIJoystick);
+        pad->SetCooperativeLevel(hwnd, DISCL_BACKGROUND | DISCL_EXCLUSIVE);
+        DIJOYSTATE state{};
+        Check(SUCCEEDED(pad->GetDeviceState(sizeof(state), &state)), "an active game reads the controller");
+        SendMessageW(hwnd, WM_ACTIVATEAPP, FALSE, 0);
+        Check(pad->GetDeviceState(sizeof(state), &state) == DIERR_INPUTLOST, "an inactive one is told that the input is lost");
+        pad->Release();
+        di->Release();
+    }
+
     int Run(const std::string& scenario, const std::wstring& ini)
     {
         if (!wndmode::Initialize(ini)) { Check(false, "Initialize"); return 1; }
@@ -619,6 +924,14 @@ namespace child
         else if (scenario == "extrakey") ScenarioExtraKey();
         else if (scenario == "fps") ScenarioFps();
         else if (scenario == "dinput") ScenarioDInput();
+        else if (scenario == "reload") ScenarioReload();
+        else if (scenario == "recreate") ScenarioRecreate();
+        else if (scenario == "backgroundresize") ScenarioBackgroundResize();
+        else if (scenario == "d3d9windowed") ScenarioD3D9Windowed();
+        else if (scenario == "ddrawflip") ScenarioDDrawFlip();
+        else if (scenario == "ddrawrelease") ScenarioDDrawRelease();
+        else if (scenario == "dinputbuffered") ScenarioDInputBuffered();
+        else if (scenario == "dinputcontroller") ScenarioDInputController();
         else { Check(false, "unknown scenario"); }
         printf("DONE\n");
         return g_failures;
@@ -783,6 +1096,51 @@ TEST_CASE("ShowFps: the frame rate is shown in the window title", "[wndmode][fps
 TEST_CASE("UseDirectInput: exclusive cooperative levels become non-exclusive", "[wndmode][dinput]")
 {
     ExpectChild("dinput", std::string(kBaseIni) + "UseDirectInput=1\r\n");
+}
+
+TEST_CASE("UseDirectInput: input from while the game was inactive is dropped", "[wndmode][dinput]")
+{
+    ExpectChild("dinputbuffered", std::string(kBaseIni) + "UseDirectInput=1\r\n");
+}
+
+TEST_CASE("UseDirectInput: controllers are lost while the game is inactive", "[wndmode][dinput]")
+{
+    ExpectChild("dinputcontroller", std::string(kBaseIni) + "UseDirectInput=1\r\n");
+}
+
+TEST_CASE("Hooks are installed again after a DLL was unloaded and loaded", "[wndmode][d3d8]")
+{
+    ExpectChild("reload", kBaseIni);
+}
+
+TEST_CASE("A recreated game window gets input", "[wndmode][window]")
+{
+    ExpectChild("recreate", kBaseIni);
+}
+
+TEST_CASE("UseBackgroundResize: the window can be minimised", "[wndmode][window]")
+{
+    ExpectChild("backgroundresize", std::string(kBaseIni) + "UseBackgroundResize=1\r\n");
+}
+
+TEST_CASE("Direct3D 9: windowed devices are left alone, also when the game switches modes", "[wndmode][d3d9]")
+{
+    ExpectChild("d3d9windowed", kBaseIni);
+}
+
+TEST_CASE("DirectDraw: Flip shows the back buffer", "[wndmode][ddraw]")
+{
+    ExpectChild("ddrawflip", kBaseIni);
+}
+
+TEST_CASE("UseDDrawFlipBlt: Flip shows the back buffer", "[wndmode][ddraw]")
+{
+    ExpectChild("ddrawflip", std::string(kBaseIni) + "UseDDrawFlipBlt=1\r\n");
+}
+
+TEST_CASE("DirectDraw: the object is released before its primary", "[wndmode][ddraw]")
+{
+    ExpectChild("ddrawrelease", kBaseIni);
 }
 
 // --- configuration

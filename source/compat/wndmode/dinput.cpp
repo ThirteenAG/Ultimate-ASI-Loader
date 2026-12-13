@@ -1,6 +1,8 @@
 // UseDirectInput (DirectInput 1-8, A and W): devices are made non-exclusive, since an exclusive
 // mouse is captured and hidden in a window and an exclusive keyboard blocks Alt+Tab. While the game
 // window is inactive they report no input, so keys typed into other windows don't reach the game.
+// Controllers keep their access (force feedback needs it exclusive) and are reported as lost
+// instead, since an all-zero state is a stick pushed into the corner.
 #include "internal.hpp"
 #define DIRECTINPUT_VERSION 0x0800
 #include <dinput.h>
@@ -10,7 +12,7 @@ namespace wndmode
     namespace
     {
         // vtable slots (identical for IDirectInputDevice, 2, 7 and 8, A and W)
-        enum { DEV_Acquire = 7, DEV_GetDeviceState = 9, DEV_GetDeviceData = 10, DEV_SetCooperativeLevel = 13 };
+        enum { DEV_GetCapabilities = 3, DEV_Acquire = 7, DEV_GetDeviceState = 9, DEV_GetDeviceData = 10, DEV_SetCooperativeLevel = 13 };
         enum { DI_CreateDevice = 3, DI7_CreateDeviceEx = 9 };
 
         // IIDs (from dinput.h) compared by value to avoid linking dxguid.lib
@@ -23,6 +25,41 @@ namespace wndmode
         Create8Fn oDirectInput8Create;
         CreateFn oDirectInputCreateA, oDirectInputCreateW;
         CreateExFn oDirectInputCreateEx;
+
+        struct Device
+        {
+            void* dev;
+            bool controller; // neither mouse nor keyboard
+        };
+        SRWLOCK g_devLock = SRWLOCK_INIT;
+        std::vector<Device> g_devices;
+
+        void AddDevice(void* dev)
+        {
+            DIDEVCAPS caps{ sizeof(DIDEVCAPS_DX3) };
+            using GetCapsFn = HRESULT(STDMETHODCALLTYPE*)(void*, LPDIDEVCAPS);
+            bool controller = false;
+            if (SUCCEEDED(Orig<GetCapsFn>(dev, DEV_GetCapabilities)(dev, &caps)))
+            {
+                // DirectInput 8 numbers the types differently: 2 and 3 are mouse and keyboard up to version 7
+                BYTE type = GET_DIDEVICE_TYPE(caps.dwDevType);
+                controller = type != 2 && type != 3 && type != DI8DEVTYPE_MOUSE && type != DI8DEVTYPE_KEYBOARD;
+            }
+            AcquireSRWLockExclusive(&g_devLock);
+            std::erase_if(g_devices, [&](const Device& d) { return d.dev == dev; }); // address of a released device
+            g_devices.push_back({ dev, controller });
+            ReleaseSRWLockExclusive(&g_devLock);
+        }
+
+        bool IsController(void* dev)
+        {
+            bool controller = false;
+            AcquireSRWLockShared(&g_devLock);
+            for (auto& d : g_devices)
+                if (d.dev == dev) { controller = d.controller; break; }
+            ReleaseSRWLockShared(&g_devLock);
+            return controller;
+        }
 
         HRESULT STDMETHODCALLTYPE Dev_Acquire(IUnknown* dev)
         {
@@ -38,20 +75,28 @@ namespace wndmode
                 if (hr == DI_OK || hr == S_FALSE)
                     return Orig<decltype(&Dev_GetDeviceState)>(dev, DEV_GetDeviceState)(dev, size, data);
             }
+            if (IsController(dev)) return DIERR_INPUTLOST;
             if (data) memset(data, 0, size);
             return DI_OK;
         }
 
         HRESULT STDMETHODCALLTYPE Dev_GetDeviceData(IUnknown* dev, DWORD objSize, LPDIDEVICEOBJECTDATA rgdod, LPDWORD inOut, DWORD flags)
         {
+            auto orig = Orig<decltype(&Dev_GetDeviceData)>(dev, DEV_GetDeviceData);
             if (IsAppActive())
             {
                 HRESULT hr = Orig<decltype(&Dev_Acquire)>(dev, DEV_Acquire)(dev);
                 if (hr == DI_OK || hr == S_FALSE)
-                    return Orig<decltype(&Dev_GetDeviceData)>(dev, DEV_GetDeviceData)(dev, objSize, rgdod, inOut, flags);
+                    return orig(dev, objSize, rgdod, inOut, flags);
+            }
+            else
+            {
+                // what is typed into other windows is buffered too: drop it, or the game gets it when it is active again
+                DWORD all = INFINITE;
+                orig(dev, objSize, nullptr, &all, 0);
             }
             if (inOut) *inOut = 0;
-            return DI_OK;
+            return IsController(dev) ? DIERR_INPUTLOST : DI_OK;
         }
 
         HRESULT STDMETHODCALLTYPE Dev_SetCooperativeLevel(IUnknown* dev, HWND hwnd, DWORD flags)
@@ -60,7 +105,7 @@ namespace wndmode
             // Background access stays: input is filtered while the game is
             // inactive anyway, and foreground access fails for child windows.
             DWORD fixed = flags;
-            if (fixed & DISCL_EXCLUSIVE) fixed = (fixed & ~DISCL_EXCLUSIVE) | DISCL_NONEXCLUSIVE;
+            if ((fixed & DISCL_EXCLUSIVE) && !IsController(dev)) fixed = (fixed & ~DISCL_EXCLUSIVE) | DISCL_NONEXCLUSIVE;
             fixed &= ~DISCL_NOWINKEY;
             HWND top = hwnd ? GetAncestor(hwnd, GA_ROOT) : nullptr;
             HRESULT hr = orig(dev, top ? top : hwnd, fixed);
@@ -73,6 +118,7 @@ namespace wndmode
 
         void PatchDevice(void* dev)
         {
+            AddDevice(dev);
             PatchVtable(dev, DEV_Acquire, (void*)Dev_Acquire);
             PatchVtable(dev, DEV_GetDeviceState, (void*)Dev_GetDeviceState);
             PatchVtable(dev, DEV_GetDeviceData, (void*)Dev_GetDeviceData);

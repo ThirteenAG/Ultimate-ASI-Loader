@@ -72,27 +72,32 @@ namespace wndmode
             return true;
         }
 
-        // A DLL we hooked was unloaded: forget the hooks so they are installed again if it comes back,
-        // and before another module can be mapped at those addresses.
+        // A DLL we hooked is being unloaded: forget the hooks so they are installed again if it comes back,
+        // and before another module can be mapped at those addresses. It is still mapped here, so MinHook
+        // can restore the code, which it does before it drops an entry.
         void ForgetModule(void* base, size_t size)
         {
+            auto inside = [&](const void* p) { return (uintptr_t)p >= (uintptr_t)base && (uintptr_t)p < (uintptr_t)base + size; };
             bool any = false;
             for (auto& h : g_exports)
             {
-                if (!h.target || (uintptr_t)h.target < (uintptr_t)base || (uintptr_t)h.target >= (uintptr_t)base + size) continue;
-                MH_RemoveHook(h.target); // the code is gone, this only releases MinHook's entry
+                if (!h.target || !inside(h.target)) continue;
+                MH_RemoveHook(h.target);
                 h.target = nullptr;
                 *h.original = nullptr;
                 any = true;
             }
             AcquireSRWLockExclusive(&g_vtLock);
             for (size_t i = g_methods.size(); i-- > 0;)
-                if ((uintptr_t)g_methods[i].target >= (uintptr_t)base && (uintptr_t)g_methods[i].target < (uintptr_t)base + size)
+                if (inside(g_methods[i].target))
                 {
                     MH_RemoveHook(g_methods[i].target);
                     g_methods.erase(g_methods.begin() + i);
                     any = true;
                 }
+            // the DLL comes back with fresh vtables, usually at the same address
+            any |= std::erase_if(g_slots, [&](const VtableSlot& s) { return inside(s.vtbl); }) != 0;
+            std::erase_if(g_tags, [&](const auto& t) { return inside(t.first); });
             ReleaseSRWLockExclusive(&g_vtLock);
             if (any) Log("module at %p unloaded, its hooks are pending again", base);
         }
