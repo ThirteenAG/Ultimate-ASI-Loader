@@ -21,8 +21,8 @@ struct BuiltinOwner
     void ReleaseStaticLocks();
     std::vector<std::pair<void *, void (*)(void *)>> objects;
     std::vector<WriteRecord> writes;
-    // Freed with the owner, like the module's code. Patched instructions may still be
-    // jumping through these stubs after Unload().
+    // Freed with the owner, like the module's code. Patched instructions may still be jumping through
+    // these stubs after Unload(), and threads may still be in the stubs and trampolines of removed hooks.
     std::vector<std::pair<void *, void (*)(void *)>> retained;
     ~BuiltinOwner()
     {
@@ -33,6 +33,9 @@ struct BuiltinOwner
     void Retain(void *object, void (*destroy)(void *))
     {
         std::lock_guard<std::mutex> lock(mutex);
+        for (auto &r : retained)
+            if (r.first == object)
+                return;
         retained.push_back({object, destroy});
     }
     // Newest first.
@@ -57,6 +60,8 @@ struct BuiltinOwner
         objects.push_back({object, release});
     }
 };
+// Release function of a hook handle: removes the hook, its memory stays with the owner.
+using ReleaseHook = void (*)(void *handle, BuiltinOwner *owner);
 std::map<std::string, std::string> HeaderSources();
 void *BuiltinSymbol(const std::string &name);
 } // namespace cxxsnippets

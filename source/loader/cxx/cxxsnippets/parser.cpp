@@ -237,7 +237,7 @@ class Parser
     }
     bool TypeStart()
     {
-        if (Is("[["))
+        if (Is("[") && Peek(1).Is("["))
             return true;
         static const std::set<std::string> words = {
             "void",   "bool",     "char",  "wchar_t", "char16_t", "char32_t",  "short",    "int",    "long",
@@ -299,8 +299,9 @@ class Parser
     std::string Attributes()
     {
         std::string link;
-        while (Eat("[["))
+        while (Is("[") && Peek(1).Is("["))
         {
+            p += 2;
             Need("cxxsnippets");
             Need("::");
             std::string attr = Ident();
@@ -324,7 +325,8 @@ class Parser
                     pendingRelease = t.str;
                 Need(")");
             }
-            Need("]]");
+            Need("]");
+            Need("]");
         }
         return link;
     }
@@ -703,19 +705,19 @@ class Parser
                 auto d = Decl(s.type, s.conv);
                 if (d.type->IsFunction())
                 {
-                    auto fn = DeclareFunction(d, s);
-                    st->methods.push_back(fn);
                     auto self = Node<VarDecl>();
                     self->name = "this";
                     self->type = st->handle || st->value ? t : ty.Pointer(t);
                     self->parameter = true;
                     self->loc = d.loc;
-                    fn->params.insert(fn->params.begin(), self);
-                    auto sig = fn->type->sig;
+                    d.params.insert(d.params.begin(), self);
+                    d.defaults.insert(d.defaults.begin(), nullptr);
+                    auto sig = d.type->sig;
                     sig.params.insert(sig.params.begin(), self->type);
                     sig.conv = EffectiveConv(s.conv, ty.target.x64, !(st->handle || st->value));
-                    fn->type = ty.Function(sig);
-                    fn->defaults.insert(fn->defaults.begin(), nullptr);
+                    d.type = ty.Function(sig);
+                    auto fn = DeclareFunction(d, s);
+                    st->methods.push_back(fn);
                     Eat("const");
                     if (Is("{"))
                     {
@@ -839,11 +841,17 @@ class Parser
         u.functions.push_back(fn);
         return fn;
     }
+    static bool IsAggregate(Type *type)
+    {
+        return type->IsStruct() && !(type->st->handle || type->st->value);
+    }
     void Body(FuncDecl *fn)
     {
-        if (fn->type->sig.ret->IsStruct() && !(fn->type->sig.ret->st->handle || fn->type->sig.ret->st->value))
+        if (IsAggregate(fn->type->sig.ret))
             Error(fn->loc, "return user aggregates by reference or pointer");
         auto previous = function;
+        int outerLoops = loops, outerSwitches = switches;
+        loops = switches = 0;
         auto savedScope = scope;
         scope = Node<Namespace>();
         scope->parent = savedScope;
@@ -862,6 +870,10 @@ class Parser
         localBoundaries.pop_back();
         function = previous;
         scope = savedScope;
+        loops = outerLoops;
+        switches = outerSwitches;
+        if (IsAggregate(fn->type->sig.ret)) // deduced from a return statement
+            Error(fn->loc, "return user aggregates by reference or pointer");
         if (fn->type->sig.ret == autoType)
         {
             auto sig = fn->type->sig;
@@ -879,7 +891,15 @@ class Parser
             {
                 do
                 {
-                    e->args.push_back(Is("{") ? Initializer(t) : Expression(2));
+                    size_t i = e->args.size();
+                    if (IsAggregate(t) && i >= (t->st->isUnion ? 1 : t->st->fields.size()))
+                        Error(Peek().loc, "too many struct initializers");
+                    if (IsAggregate(t))
+                        e->args.push_back(Initializer(t->st->fields[i].type));
+                    else if (t->IsArray())
+                        e->args.push_back(Initializer(t->base));
+                    else
+                        e->args.push_back(Is("{") ? Initializer(t) : Expression(2));
                 } while (Eat(",") && !Is("}"));
                 Need("}");
             }
@@ -955,6 +975,15 @@ class Parser
                 }
                 continue;
             }
+            bool blockExtern = !global && s.external;
+            if (blockExtern)
+                if (auto existing = Lookup<VarDecl *>({scope, d.name}, &Namespace::variables))
+                {
+                    if (existing->type != d.type && !d.type->IsArray())
+                        Error(d.loc, "declared before with a different type");
+                    locals.back()[d.name] = existing;
+                    continue;
+                }
             auto v = Node<VarDecl>();
             v->name = d.name;
             v->qualified = Qualified(d.name);
@@ -963,7 +992,7 @@ class Parser
             v->constant = d.type->isConst;
             v->internal = s.internal;
             v->external = s.external;
-            v->global = global;
+            v->global = global || blockExtern;
             if (!global && s.internal)
             {
                 v->global = true;
@@ -1018,7 +1047,8 @@ class Parser
                 u.globals.push_back(v);
             else
                 function->locals.push_back(v);
-            result.push_back(v);
+            if (!blockExtern) // nothing to initialize
+                result.push_back(v);
         } while (Eat(","));
         Need(";");
         return result;
@@ -1382,6 +1412,11 @@ class Parser
             return 2;
         return 100;
     }
+    // A call or cast that gives a reference is used like the object it refers to.
+    Expr *Referred(Expr *e)
+    {
+        return e->type->IsRef() ? Unary("*", Unary("&", e, e->loc), e->loc) : e;
+    }
     Expr *Cast(Expr *e, Type *t, bool explicitCast = false)
     {
         if (t == autoType || e->type == t)
@@ -1433,7 +1468,7 @@ class Parser
         auto r = New(EK::Cast, t, e->loc);
         r->a = e;
         r->lvalue = t->IsRef();
-        return r;
+        return explicitCast ? Referred(r) : r;
     }
     Expr *Unary(std::string op, Expr *a, Loc loc)
     {
@@ -1662,12 +1697,14 @@ class Parser
         auto &sig = t->base->sig;
         if (args.size() < sig.params.size() || (args.size() > sig.params.size() && !sig.variadic))
             Error(loc, "wrong number of arguments");
+        if (IsAggregate(sig.ret))
+            Error(loc, "functions returning a struct by value are not supported");
         for (size_t i = 0; i < args.size(); ++i)
         {
             Type *pt = i < sig.params.size()                           ? sig.params[i]
                        : ty.Unqualified(args[i]->type) == ty.Float() ? ty.Double() // const float too
                                                                        : Promote(Decay(args[i]->type));
-            if (pt->IsStruct() && !(pt->st->handle || pt->st->value))
+            if (IsAggregate(pt))
                 Error(loc, "aggregate arguments are not supported");
             args[i] = Cast(args[i], pt);
         }
@@ -1675,7 +1712,7 @@ class Parser
         e->a = callee;
         e->args = std::move(args);
         e->lvalue = sig.ret->IsRef();
-        return e;
+        return Referred(e);
     }
     Expr *Construct(Type *type, std::vector<Expr *> args, Loc loc)
     {
@@ -1688,6 +1725,19 @@ class Parser
         if (type->IsScalar() && args.size() <= 1)
             return args.empty() ? Number(0, type, loc) : Cast(args[0], type, true);
         Error(loc, "unsupported construction");
+    }
+    // `this` of the function being parsed; a lambda has none.
+    VarDecl *This()
+    {
+        // no boundary while parsing class-scope expressions (default member initializers)
+        for (size_t i = locals.size(); i > (localBoundaries.empty() ? 0 : localBoundaries.back());)
+        {
+            --i;
+            auto it = locals[i].find("this");
+            if (it != locals[i].end())
+                return it->second;
+        }
+        return nullptr;
     }
     Expr *Primary()
     {
@@ -1703,6 +1753,8 @@ class Parser
                 type = t.ival <= UINT32_MAX && t.text.size() > 1 && t.text[0] == '0' ? ty.UInt()
                        : t.isUnsigned                                                ? ty.ULongLong()
                                                                                      : ty.LongLong();
+            if (t.kind == Tok::Int && type->kind == TK::LongLong && t.ival > INT64_MAX && t.text[0] == '0')
+                type = ty.ULongLong(); // hexadecimal, octal and binary constants only
             e = Number(t.ival, type, t.loc);
         }
         else if (t.kind == Tok::Float)
@@ -1910,13 +1962,7 @@ class Parser
                     if (fns.empty())
                     {
                         // Unqualified field access in a member function.
-                        VarDecl *self = nullptr;
-                        for (auto i = locals.rbegin(); i != locals.rend() && !self; ++i)
-                        {
-                            auto it = i->find("this");
-                            if (it != i->end())
-                                self = it->second;
-                        }
+                        VarDecl *self = This();
                         if (self && !name.qualified)
                         {
                             auto base = New(EK::Variable, self->type, t.loc);
@@ -1936,16 +1982,7 @@ class Parser
                         if (!name.qualified && !e->overloads.front()->params.empty() &&
                             e->overloads.front()->params[0]->name == "this")
                         {
-                            VarDecl *self = nullptr;
-                            // no boundary while parsing class-scope expressions (default member initializers)
-                            for (size_t i = locals.size(); i > (localBoundaries.empty() ? 0 : localBoundaries.back()) && !self;)
-                            {
-                                --i;
-                                auto it = locals[i].find("this");
-                                if (it != locals[i].end())
-                                    self = it->second;
-                            }
-                            if (self)
+                            if (auto self = This())
                             {
                                 auto receiver = New(EK::Variable, self->type, t.loc);
                                 receiver->var = self;
@@ -2247,6 +2284,9 @@ class Parser
             s->expr = Expression();
             if (!Decay(s->expr->type)->IsInteger() && !s->expr->type->IsEnum())
                 Error(loc, "switch requires an integral expression");
+            auto type = Decay(s->expr->type);
+            if (!type->IsEnum() || !type->en->scoped)
+                s->expr = Cast(s->expr, Promote(type));
             Need(")");
             ++switches;
             s->a = ParseStatement();

@@ -43,7 +43,7 @@ namespace ual::cxx
             return text;
         }
 
-        void ReportErrors(const std::wstring& path, const std::vector<cxxsnippets::Diagnostic>& errors, bool reload)
+        void ReportErrors(const std::wstring& path, const std::vector<cxxsnippets::Diagnostic>& errors, bool reload, bool running)
         {
             std::wstring details;
             for (const auto& e : errors)
@@ -54,7 +54,7 @@ namespace ual::cxx
             log::EnsureOpen(Self().dir + Self().stem + L".log");
             UAL_LOG("snippet %ls: %s", ShortName(path).c_str(), WideToUtf8(details).c_str());
             std::wstring header = (reload ? L"Unable to reload " : L"Unable to load ") + FileNameOf(path);
-            if (reload) details += L"\n\nThe previous version keeps running.";
+            if (reload) details += running ? L"\n\nThe previous version keeps running." : L"\n\nThe previous version was already unloaded.";
             if (!reload) return ui::ShowError(header, details);
             // don't block the reload thread
             std::thread([header, details] { ui::ShowError(header, details); }).detach();
@@ -142,20 +142,22 @@ namespace ual::cxx
             return o;
         }
 
-        // Null on failure, which is already reported.
-        std::unique_ptr<cxxsnippets::Module> Start(const std::wstring& path, bool reload)
+        // Null on failure, which is already reported. A module that crashed in Init is unloaded and returned in
+        // `crashed`: it has to stay mapped, other threads may be in a hook it installed.
+        std::unique_ptr<cxxsnippets::Module> Start(const std::wstring& path, bool reload, std::unique_ptr<cxxsnippets::Module>& crashed)
         {
             std::vector<cxxsnippets::Diagnostic> errors;
             auto module = cxxsnippets::CompileFile(WideToUtf8(path), MakeOptions(), errors);
             if (!module)
             {
-                ReportErrors(path, errors, reload);
+                ReportErrors(path, errors, reload, false);
                 return nullptr;
             }
             cxxsnippets::Crash crash;
             if (!module->RunInit(&crash) && crash.code)
             {
                 module->Unload();
+                crashed = std::move(module);
                 ReportCrash(path, "Init", crash);
                 return nullptr;
             }
@@ -176,11 +178,13 @@ namespace ual::cxx
         void LoadFile(const std::wstring& path)
         {
             InstallCrashReporting();
-            auto module = Start(path, false);
+            std::unique_ptr<cxxsnippets::Module> crashed;
+            auto module = Start(path, false, crashed);
             AcquireSRWLockExclusive(&g_lock);
             auto s = std::make_unique<Snippet>();
             s->path = path;
             s->module = std::move(module);
+            if (crashed) s->retired.push_back(std::move(crashed));
             g_snippets.push_back(std::move(s));
             ReleaseSRWLockExclusive(&g_lock);
         }
@@ -218,15 +222,17 @@ namespace ual::cxx
             std::vector<cxxsnippets::Diagnostic> errors;
             if (!cxxsnippets::CheckFile(WideToUtf8(path), MakeOptions(), errors))
             {
-                ReportErrors(path, errors, existing->module != nullptr);
+                ReportErrors(path, errors, existing->module != nullptr, existing->module != nullptr);
                 return;
             }
             AcquireSRWLockExclusive(&g_lock);
             Stop(*existing);
             ReleaseSRWLockExclusive(&g_lock);
-            auto module = Start(path, true);
+            std::unique_ptr<cxxsnippets::Module> crashed;
+            auto module = Start(path, true, crashed);
             AcquireSRWLockExclusive(&g_lock);
             existing->module = std::move(module);
+            if (crashed) existing->retired.push_back(std::move(crashed));
             ReleaseSRWLockExclusive(&g_lock);
         }
 
@@ -276,8 +282,10 @@ namespace ual::cxx
             {
                 DWORD r = WaitForMultipleObjects((DWORD)events.size(), events.data(), FALSE, INFINITE);
                 if (r >= WAIT_OBJECT_0 + events.size()) return;
-                // editors save in several steps, so collect changes until it's quiet
+                // editors save in several steps, so collect changes until the snippets are quiet;
+                // other files, like a log the game keeps writing, don't extend the wait
                 std::vector<std::wstring> changed;
+                ULONGLONG quiet = 0;
                 for (;;)
                 {
                     for (auto& w : watched)
@@ -289,6 +297,7 @@ namespace ual::cxx
                             {
                                 std::wstring name(info->FileName, info->FileNameLength / sizeof(wchar_t));
                                 std::wstring full = w->dir + L"\\" + name;
+                                if (IsSnippetFile(name) || IsHeaderFile(name)) quiet = GetTickCount64() + 300;
                                 if (IsSnippetFile(name))
                                 {
                                     if (std::none_of(changed.begin(), changed.end(), [&](const std::wstring& c) { return IEquals(c, full); })) changed.push_back(full);
@@ -306,7 +315,8 @@ namespace ual::cxx
                             }
                         arm(*w);
                     }
-                    if (WaitForMultipleObjects((DWORD)events.size(), events.data(), FALSE, 300) == WAIT_TIMEOUT) break;
+                    ULONGLONG now = GetTickCount64();
+                    if (now >= quiet || WaitForMultipleObjects((DWORD)events.size(), events.data(), FALSE, (DWORD)(quiet - now)) == WAIT_TIMEOUT) break;
                 }
                 for (const auto& path : changed)
                 {

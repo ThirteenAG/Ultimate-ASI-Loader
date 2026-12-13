@@ -110,9 +110,9 @@ class Evaluator
             }
             if (e->c)
             {
+                auto b = ExprValue(e->b); // can call a function, which moves the frames
                 auto &v = Variable(e->a);
                 auto a = ConvertValue(v, Kind(e->a->type), Kind(e->c->a->type));
-                auto b = ExprValue(e->b);
                 if ((e->c->op == "/" || e->c->op == "%") && !b)
                     throw NotConstant{};
                 v = ConvertValue(Calculate(a, b, Operation(e->c->op), Kind(e->c->a->type)), Kind(e->c->type),

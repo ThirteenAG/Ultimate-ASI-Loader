@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
+#include <cstring>
 #include <string>
 #include <vector>
 #include <crtdbg.h>
@@ -357,6 +358,7 @@ static void Lifetimes()
 int CaseChild(const std::string &, const std::string &);
 void UseCases();
 void Differential();
+int LanguageCases(const std::string &only);
 // Paths are UTF-8, so snippets in folders outside the ANSI code page compile with relative includes
 static void UnicodePaths()
 {
@@ -719,6 +721,239 @@ static void Examples()
     Check(count >= 13, "examples: all found");
 }
 
+// Code the compiler can't translate is an error, not a miscompiled call or a crash
+static void Rejected(const std::string &source, const char *message, const char *label)
+{
+    std::vector<cxxsnippets::Diagnostic> errors;
+    auto m = cxxsnippets::Compile(source, "rejected.cxx", {}, errors);
+    if (m || errors.empty() || errors[0].message.find(message) == std::string::npos)
+        std::fprintf(stderr, "%s\n", errors.empty() ? "compiled" : errors[0].ToString().c_str());
+    Check(!m && !errors.empty() && errors[0].message.find(message) != std::string::npos, label);
+}
+static void AggregateReturns()
+{
+    Rejected("struct V { float x, y, z; };\ntypedef V (*Get)(void *);\nint f(void *o) { V v = ((Get)0x401000)(o); return (int)v.x; }",
+             "by value", "struct returned through a function pointer");
+    Rejected("#include <injector/injector.hpp>\n#include <windows.h>\nint f() { POINT p = injector::ReadMemory<POINT>(0x401000); return p.x; }",
+             "by value", "ReadMemory of a struct");
+    Rejected("struct V { int x; };\nint f() { auto get = []() { V v{1}; return v; }; return 0; }", "reference or pointer",
+             "struct returned by a lambda");
+}
+static void LambdaScopes()
+{
+    Rejected("int f() { while (true) { auto g = []() { break; }; g(); } }", "break outside", "break in a lambda inside a loop");
+    Rejected("int f(int x) { switch (x) { case 1: auto g = []() { break; }; g(); } return 0; }", "break outside", "break in a lambda inside a switch");
+    Rejected("struct S { int x; int f() { auto g = []() { return x; }; return g(); } };", "unknown name", "field named in a lambda");
+}
+
+// The test executable exports timeGetTime, as the loader exports the functions of every DLL it can replace
+extern "C" unsigned long exe_timeGetTime()
+{
+    return 0x1234567;
+}
+static void Imports()
+{
+    Check(LoadLibraryA("winmm.dll") != nullptr, "winmm.dll");
+    auto m = Build("extern \"C\" unsigned long __stdcall timeGetTime();\nunsigned long now() { return timeGetTime(); }\n"
+                   "extern \"C\" int case_add(int a, int b);\nint own() { return case_add(2, 3); }\n");
+    Check(Get<unsigned long (*)()>(*m, "now")() != 0x1234567, "an import binds to the system DLL, not to the host's export of the same name");
+    Check(Get<int (*)()>(*m, "own")() == 5, "an import only the host exports");
+}
+
+static const float hostHalf()
+{
+    return 0.5f;
+}
+static void ConstReturns()
+{
+    cxxsnippets::Options o;
+    o.symbols = {{"hostHalf", (void *)hostHalf}};
+    auto m = Build("constexpr float pi() { return 3.5f; }\nconst float quarter() { return 0.25f; }\nconst double eighth() { return 0.125; }\n"
+                   "extern \"C\" const float hostHalf();\nint half() { return (int)(hostHalf() * 100.0f); }\n",
+                   o);
+    Check(Get<float (*)()>(*m, "pi")() == 3.5f, "constexpr float function called by the host");
+    Check(Get<float (*)()>(*m, "quarter")() == 0.25f && Get<double (*)()>(*m, "eighth")() == 0.125, "const floating result returned to the host");
+    Check(Get<int (*)()>(*m, "half")() == 50, "const float result of a host function");
+}
+
+// Backslashes in an #include are part of the path, not escape sequences
+static void HeaderPaths()
+{
+    cxxsnippets::Options o;
+    o.headers = {{"sub/hooks.h", "int hooks = 1;\n"}, {"nested/file.h", "int file = 10;\n"}, {"sub/angled.h", "int angled = 100;\n"}};
+    auto m = Build("#include \"sub\\hooks.h\"\n#include \"Nested\\file.h\"\n#include <sub\\angled.h>\n"
+                   "#if __has_include(\"sub\\hooks.h\")\nint sum() { return hooks + file + angled; }\n#endif\n",
+                   o);
+    Check(Get<int (*)()>(*m, "sum")() == 111, "backslashes in include paths");
+    Rejected("char const *text = \"a\\q\";", "unknown escape sequence", "unknown escape sequence in a string");
+    Rejected("int x = 'ab';", "multi-character", "multi-character constant");
+    Rejected("int x = 3 @ 4;", "unexpected character", "unexpected character");
+}
+
+// Zero elements need no code of their own
+static void LargeInitializers()
+{
+    auto m = Build("char global[1 << 20] = {};\nint grid[256][256] = {{1}};\n"
+                   "int use() { static int counters[4096] = {3}; char local[65536] = {5}; return counters[0] + counters[4095] + local[0] + local[65535]; }\n");
+    if (m->CodeSize() >= 10000)
+        std::fprintf(stderr, "code size: %zu\n", m->CodeSize());
+    Check(m->CodeSize() < 10000, "code size of large zero initializers");
+    Check(Get<int (*)()>(*m, "use")() == 8 && *(int *)m->Find("grid") == 1, "large initializers");
+}
+
+// call() on a hook that was never created returns zero, like safetyhook
+static void EmptyHooks()
+{
+    auto m = Build(R"(
+        #include <safetyhook.hpp>
+        SafetyHookInline g;
+        int integers(){return 1000+g.call<int>(3)+g.stdcall<int>(1,2)*2+g.thiscall<int>(1,2)*3+g.fastcall<int>(1,2,3)*4+g.ccall<int>()*5;}
+        float floating(){return 1.5f+g.call<float>(2.0f)+g.stdcall<float>(1,2.0);}
+        double wide(){return 2.5+g.stdcall<double>(2.0)+g.fastcall<long long>(1LL,2);}
+        int nothing(){g.call(1);g.stdcall<void>(1,2);return 7;}
+    )");
+    Check(Get<int (*)()>(*m, "integers")() == 1000, "call on an empty hook: integers");
+    Check(Get<float (*)()>(*m, "floating")() == 1.5f, "call on an empty hook: float");
+    Check(Get<double (*)()>(*m, "wide")() == 2.5, "call on an empty hook: double and 64-bit");
+    Check(Get<int (*)()>(*m, "nothing")() == 7, "call on an empty hook: void");
+}
+
+// A snippet is unloaded while another thread is inside its hook: the thread finishes as if nothing happened
+static HANDLE hookEntered, hookLeave;
+static int hostBlock()
+{
+    SetEvent(hookEntered);
+    WaitForSingleObject(hookLeave, 3000);
+    return 0;
+}
+static volatile bool slowReturned;
+extern "C" __declspec(noinline) int hostSlow(int x)
+{
+    volatile int y = x;
+    hostBlock();
+    slowReturned = true;
+    return y + 1;
+}
+static int hookedResult;
+template <class F> static HANDLE RunInHook(F function)
+{
+    static F call;
+    call = function;
+    ResetEvent(hookEntered);
+    ResetEvent(hookLeave);
+    hookedResult = -1;
+    HANDLE thread = CreateThread(nullptr, 0, [](void *) -> DWORD { hookedResult = call(); return 0; }, nullptr, 0, nullptr);
+    Check(thread && WaitForSingleObject(hookEntered, 3000) == WAIT_OBJECT_0, "thread inside the hook");
+    return thread;
+}
+static int Finish(HANDLE thread)
+{
+    SetEvent(hookLeave);
+    Check(WaitForSingleObject(thread, 5000) == WAIT_OBJECT_0, "thread left the hook");
+    CloseHandle(thread);
+    return hookedResult;
+}
+static HANDLE startedThread;
+static int hostStart()
+{
+    startedThread = RunInHook([] { return case_add(2, 3); });
+    return 0;
+}
+static cxxsnippets::Options HookOptions()
+{
+    if (!hookEntered)
+    {
+        hookEntered = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+        hookLeave = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+    }
+    cxxsnippets::Options o;
+    o.symbols = {{"hostBlock", (void *)hostBlock}, {"hostSlow", (void *)hostSlow}, {"hostStart", (void *)hostStart}};
+    return o;
+}
+static const std::string inlineHook = R"(
+    #include <safetyhook.hpp>
+    extern "C" int case_add(int a,int b); extern "C" int hostBlock(); extern "C" int hostStart();
+    SafetyHookInline g;
+    int replace(int a,int b){hostBlock();return g.call<int>(a,b)+100;}
+    void clear(){g={};}
+    void enable(){g.enable();}
+)";
+static void UnloadInsideInlineHook()
+{
+    auto o = HookOptions();
+    auto m = Build(inlineHook + "void Init(){g=safetyhook::create_inline(case_add,replace);}", o);
+    Check(m->RunInit(), "inline hook: Init");
+    auto thread = RunInHook([] { return case_add(2, 3); });
+    m->Unload();
+    Check(case_add(2, 3) == 5, "inline hook: removed by Unload");
+    Get<void (*)()>(*m, "enable")();
+    Check(case_add(2, 3) == 5, "inline hook: a thread of the snippet can't enable it again after Unload");
+    Check(Finish(thread) == 105, "inline hook: the original is still called after Unload");
+}
+static void ClearInsideInlineHook()
+{
+    auto o = HookOptions();
+    auto m = Build(inlineHook + "void Init(){g=safetyhook::create_inline(case_add,replace);}", o);
+    m->RunInit();
+    auto thread = RunInHook([] { return case_add(2, 3); });
+    Get<void (*)()>(*m, "clear")();
+    Check(Finish(thread) == 100, "inline hook: call returns zero once the handle is cleared");
+}
+// global initialization fails with the hook in use
+static void CrashWithHookInUse()
+{
+    auto o = HookOptions();
+    std::vector<cxxsnippets::Diagnostic> errors;
+    auto m = cxxsnippets::Compile(inlineHook + "int Install(){g=safetyhook::create_inline(case_add,replace);return 0;}\n"
+                                          "int Crash(){int *p=nullptr;return *p;}\nint a=Install();int b=hostStart();int c=Crash();",
+                             "init.cxx", o, errors);
+    Check(!m && case_add(2, 3) == 5, "inline hook: removed after a crash in global initialization");
+    Check(Finish(startedThread) == 105, "inline hook: a thread inside it survives the crash");
+}
+static void UnloadDuringOriginal()
+{
+    auto o = HookOptions();
+    auto m = Build(R"(
+        #include <safetyhook.hpp>
+        extern "C" int hostSlow(int x);
+        SafetyHookInline g;
+        int replace(int x){return g.call<int>(x)+10;}
+        void Init(){g=safetyhook::create_inline(hostSlow,replace);}
+    )",
+              o);
+    Check(m->RunInit(), "inline hook of a slow function: Init");
+    auto thread = RunInHook([] { return hostSlow(1); });
+    m->Unload();
+    Check(!slowReturned, "Unload does not wait for the original to return");
+    Check(Finish(thread) == 12, "inline hook of a slow function: result");
+}
+static void UnloadInsideMidHook()
+{
+    auto o = HookOptions();
+    // int f(int x) { x += 42 or 1042; } with room for the hook before the addition
+    static unsigned char *code = (unsigned char *)VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    const unsigned char x64[] = {0x8b, 0xc1, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x05, 0x2a, 0, 0, 0, 0xc3};
+    const unsigned char x86[] = {0x8b, 0x44, 0x24, 0x04, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x05, 0x2a, 0, 0, 0, 0xc3};
+    const size_t site = sizeof(void *) == 8 ? 2 : 4;
+    for (int i = 0; i < 2; ++i)
+        std::memcpy(code + i * 256, sizeof(void *) == 8 ? x64 : x86, sizeof(void *) == 8 ? sizeof(x64) : sizeof(x86));
+    code[256 + site + 10] = 4; // 0x42a = 1066
+    o.symbols.push_back({"midSite", code + site});
+    o.symbols.push_back({"otherSite", code + 256 + site});
+    const std::string midHook = "#include <safetyhook.hpp>\nextern \"C\" int hostBlock();extern \"C\" unsigned char midSite[1];extern \"C\" unsigned char otherSite[1];\n"
+                                "SafetyHookMid g;void handler(SafetyHookContext &c){hostBlock();}\n";
+    auto m = Build(midHook + "void Init(){g=safetyhook::create_mid((void*)midSite,handler);}", o);
+    Check(m->RunInit(), "mid hook: Init");
+    auto thread = RunInHook([] { return ((int (*)(int))code)(2); });
+    m->Unload();
+    auto other = Build(midHook + "void Init(){g=safetyhook::create_mid((void*)otherSite,handler);}", o); // would reuse a freed stub
+    Check(other->RunInit(), "second mid hook: Init");
+    Check(Finish(thread) == 44, "mid hook: the thread returns to the hooked code after Unload");
+    other.reset();
+    m.reset();
+    VirtualFree(code, 0, MEM_RELEASE);
+}
+
 int main(int argc, char **argv)
 {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
@@ -727,27 +962,53 @@ int main(int argc, char **argv)
     _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
     if (argc == 4 && std::string(argv[1]) == "--case")
         return CaseChild(argv[2], argv[3]);
-    Basic();
-    Features();
-    ABI();
-    Preprocessor();
-    UnicodePaths();
-    Locations();
-    CheckOnly();
-    Unloading();
-    GameStyleHooks();
-    FarCalls();
-    ExampleFeatures();
-    Examples();
-    Crashes();
-    LinkageDeclarations();
-    Bindings();
-    StackWritesNotReverted();
-    EdgeCases();
-    Lifetimes();
-    Errors();
-    VariadicMacros();
-    Differential();
-    UseCases();
+    const std::pair<const char *, void (*)()> tests[] = {
+        {"Basic", Basic},
+        {"Features", Features},
+        {"ABI", ABI},
+        {"Preprocessor", Preprocessor},
+        {"UnicodePaths", UnicodePaths},
+        {"Locations", Locations},
+        {"CheckOnly", CheckOnly},
+        {"Unloading", Unloading},
+        {"GameStyleHooks", GameStyleHooks},
+        {"FarCalls", FarCalls},
+        {"ExampleFeatures", ExampleFeatures},
+        {"Examples", Examples},
+        {"Crashes", Crashes},
+        {"LinkageDeclarations", LinkageDeclarations},
+        {"Bindings", Bindings},
+        {"StackWritesNotReverted", StackWritesNotReverted},
+        {"EdgeCases", EdgeCases},
+        {"Lifetimes", Lifetimes},
+        {"Errors", Errors},
+        {"VariadicMacros", VariadicMacros},
+        {"AggregateReturns", AggregateReturns},
+        {"LambdaScopes", LambdaScopes},
+        {"Imports", Imports},
+        {"ConstReturns", ConstReturns},
+        {"HeaderPaths", HeaderPaths},
+        {"LargeInitializers", LargeInitializers},
+        {"EmptyHooks", EmptyHooks},
+        {"UnloadInsideInlineHook", UnloadInsideInlineHook},
+        {"ClearInsideInlineHook", ClearInsideInlineHook},
+        {"CrashWithHookInUse", CrashWithHookInUse},
+        {"UnloadDuringOriginal", UnloadDuringOriginal},
+        {"UnloadInsideMidHook", UnloadInsideMidHook},
+        {"LanguageCases", [] { checks += LanguageCases(""); }},
+        {"Differential", Differential},
+        {"UseCases", UseCases},
+    };
+    // an argument selects one test or one case of corpus.cpp
+    const std::string only = argc > 1 ? argv[1] : "";
+    bool found = only.empty();
+    for (auto &test : tests)
+        if (only.empty() || only == test.first)
+        {
+            test.second();
+            found = true;
+        }
+    if (!found)
+        Check(LanguageCases(only) != 0, "unknown test name");
     std::printf("PASS: %d unit checks (%s)\n", checks, sizeof(void *) == 8 ? "x64" : "Win32");
 }

@@ -235,6 +235,8 @@ class Preprocessor
                 if (TryExpand(t, pending, true))
                     continue;
             }
+            if (t.kind == Tok::Invalid)
+                Error(t.loc, t.str);
             out.push_back(std::move(t));
         }
     }
@@ -253,6 +255,7 @@ class Preprocessor
         {
             t.kind = Tok::String;
             t.str = sm.Get(t.loc.file).name;
+            t.text = Quote(t.str);
             t.charWidth = 1;
             out.push_back(t);
             return true;
@@ -327,17 +330,17 @@ class Preprocessor
         std::vector<Token> result = Substitute(m, args, t);
         auto hide = std::make_shared<std::set<std::string>>(t.hide ? *t.hide : std::set<std::string>{});
         hide->insert(t.text);
-        for (auto &r : result)
-        {
-            if (r.hide)
-                for (auto &h : *r.hide)
-                    hide->insert(h);
-        }
-        std::shared_ptr<const std::set<std::string>> shared = hide;
         for (size_t k = result.size(); k-- > 0;)
         {
             Token r = result[k];
-            r.hide = shared;
+            if (r.hide) // from an argument: the macros it came from stay hidden in this token only
+            {
+                auto own = std::make_shared<std::set<std::string>>(*r.hide);
+                own->insert(hide->begin(), hide->end());
+                r.hide = own;
+            }
+            else
+                r.hide = hide;
             r.loc = t.loc;
             r.bol = false;
             if (k == 0)
@@ -378,6 +381,18 @@ class Preprocessor
     {
         return t.text;
     }
+    // Spelling of a string literal with this value.
+    static std::string Quote(const std::string &value)
+    {
+        std::string text = "\"";
+        for (char c : value)
+        {
+            if (c == '"' || c == '\\')
+                text += '\\';
+            text += c;
+        }
+        return text + "\"";
+    }
 
     std::vector<Token> Substitute(const Macro &m, const std::vector<std::vector<Token>> &args, const Token &at)
     {
@@ -401,7 +416,7 @@ class Preprocessor
                 st.kind = Tok::String;
                 st.loc = at.loc;
                 st.str = s;
-                st.text = "\"" + s + "\"";
+                st.text = Quote(s);
                 res.push_back(st);
                 ++k;
                 continue;
@@ -417,13 +432,20 @@ class Preprocessor
                 const Token &nt = b[k + 1];
                 int np = m.function ? ParamIndex(m, nt) : -1;
                 std::vector<Token> right = np >= 0 ? args[np] : std::vector<Token>{nt};
-                if (!right.empty())
+                if (m.variadic && np == (int)m.params.size() && res.back().Is(","))
+                {
+                    // , ##__VA_ARGS__ drops the comma if there are no arguments
+                    if (right.empty())
+                        res.pop_back();
+                    res.insert(res.end(), right.begin(), right.end());
+                }
+                else if (!right.empty())
                 {
                     std::string pasted = res.back().text + right.front().text;
                     int f = sm.Add("<macro paste>", "", pasted, true);
                     auto lexed = Lex(sm, f);
                     lexed.pop_back();
-                    if (lexed.size() != 1)
+                    if (lexed.size() != 1 || lexed[0].kind == Tok::Invalid)
                         Error(at.loc, "pasting \"" + res.back().text + "\" and \"" + right.front().text +
                                           "\" does not give a valid token");
                     res.back() = lexed[0];
@@ -622,8 +644,10 @@ class Preprocessor
     {
         if (toks.empty())
             Error(at, "#include expects \"FILENAME\" or <FILENAME>");
-        if (toks[0].kind == Tok::String)
-            return {toks[0].str, false};
+        // the spelling, a backslash is part of the path
+        const std::string &text = toks[0].text;
+        if ((toks[0].kind == Tok::String || toks[0].kind == Tok::Invalid) && text.size() > 1 && text.front() == '"' && text.back() == '"')
+            return {text.substr(1, text.size() - 2), false};
         if (toks[0].Is("<"))
         {
             std::string s;

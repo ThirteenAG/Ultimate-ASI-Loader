@@ -12,7 +12,7 @@ namespace ual::ui::taskdialog
     {
         const wchar_t* const kFooter = L"<a href=\"" UAL_WIDEN(rsc_UpdateUrl) L"\">" UAL_WIDEN(rsc_UpdateUrl) L"</a>";
 
-        // only one dialog is on screen at a time
+        // Per dialog: two threads can show one at the same time.
         struct DialogState
         {
             HWND hwnd = nullptr;
@@ -22,71 +22,75 @@ namespace ual::ui::taskdialog
             HHOOK messageHook = nullptr; // this thread only
             HICON taskbarIcon = nullptr;
             const std::vector<ErrorAction>* actions = nullptr;
-        } g_dialog;
+        };
+        thread_local DialogState* t_countdown = nullptr; // for MessageProc
 
-        void Unhook()
+        void Unhook(DialogState& dialog)
         {
-            if (g_dialog.messageHook) UnhookWindowsHookEx(g_dialog.messageHook);
-            g_dialog.messageHook = nullptr;
+            if (!dialog.messageHook) return;
+            UnhookWindowsHookEx(dialog.messageHook);
+            dialog.messageHook = nullptr;
+            t_countdown = nullptr;
         }
 
         // any user activity stops the countdown
-        void StopCountdown()
+        void StopCountdown(DialogState& dialog)
         {
-            if (g_dialog.interacted) return;
-            g_dialog.interacted = true;
-            if (g_dialog.countdown)
+            if (dialog.interacted) return;
+            dialog.interacted = true;
+            if (dialog.countdown)
             {
-                SendMessageW(g_dialog.hwnd, TDM_SET_ELEMENT_TEXT, TDE_FOOTER, (LPARAM)kFooter);
-                SendMessageW(g_dialog.hwnd, TDM_SET_PROGRESS_BAR_POS, 0, 0);
+                SendMessageW(dialog.hwnd, TDM_SET_ELEMENT_TEXT, TDE_FOOTER, (LPARAM)kFooter);
+                SendMessageW(dialog.hwnd, TDM_SET_PROGRESS_BAR_POS, 0, 0);
             }
-            Unhook();
+            Unhook(dialog);
         }
 
         LRESULT CALLBACK MessageProc(int code, WPARAM wp, LPARAM lp)
         {
-            if (code >= 0 && wp == PM_REMOVE && lp)
+            if (code >= 0 && wp == PM_REMOVE && lp && t_countdown)
             {
                 switch (((MSG*)lp)->message)
                 {
                 case WM_KEYDOWN:
                 case WM_LBUTTONDOWN:
                 case WM_RBUTTONDOWN:
-                case WM_MBUTTONDOWN: StopCountdown(); break;
+                case WM_MBUTTONDOWN: StopCountdown(*t_countdown); break;
                 }
             }
             return CallNextHookEx(nullptr, code, wp, lp);
         }
 
-        HRESULT CALLBACK DialogProc(HWND hwnd, UINT note, WPARAM wp, LPARAM lp, LONG_PTR)
+        HRESULT CALLBACK DialogProc(HWND hwnd, UINT note, WPARAM wp, LPARAM lp, LONG_PTR data)
         {
+            auto& dialog = *(DialogState*)data;
             switch (note)
             {
             case TDN_CREATED:
-                g_dialog.hwnd = hwnd;
-                g_dialog.interacted = false;
-                g_dialog.mouse.Start();
-                if ((g_dialog.taskbarIcon = ExecutableIcon()) != nullptr) SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)g_dialog.taskbarIcon);
-                if (g_dialog.countdown)
+                dialog.hwnd = hwnd;
+                dialog.mouse.Start();
+                if ((dialog.taskbarIcon = ExecutableIcon()) != nullptr) SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)dialog.taskbarIcon);
+                if (dialog.countdown)
                 {
                     SendMessageW(hwnd, TDM_SET_PROGRESS_BAR_RANGE, 0, MAKELPARAM(0, kCountdownSeconds * 10));
                     SendMessageW(hwnd, TDM_SET_PROGRESS_BAR_POS, kCountdownSeconds * 10, 0);
-                    g_dialog.messageHook = SetWindowsHookExW(WH_GETMESSAGE, MessageProc, nullptr, GetCurrentThreadId());
+                    t_countdown = &dialog;
+                    dialog.messageHook = SetWindowsHookExW(WH_GETMESSAGE, MessageProc, nullptr, GetCurrentThreadId());
                 }
                 break;
             case TDN_TIMER: // wp is ms since creation, fires about every 200 ms
-                if (g_dialog.countdown && !g_dialog.interacted)
+                if (dialog.countdown && !dialog.interacted)
                 {
-                    if (g_dialog.mouse.Moved()) // polled, see MouseWatch
+                    if (dialog.mouse.Moved()) // polled, see MouseWatch
                     {
-                        StopCountdown();
+                        StopCountdown(dialog);
                         break;
                     }
                     int remainingTenths = kCountdownSeconds * 10 - (int)(wp / 100);
                     if (remainingTenths <= 0)
                     {
-                        g_dialog.interacted = true;
-                        Unhook();
+                        dialog.interacted = true;
+                        Unhook(dialog);
                         SendMessageW(hwnd, TDM_CLICK_BUTTON, kFirstButton, 0);
                         break;
                     }
@@ -96,21 +100,21 @@ namespace ual::ui::taskdialog
                 }
                 break;
             case TDN_BUTTON_CLICKED:
-                StopCountdown();
-                if (g_dialog.actions && (int)wp > kFirstButton && (int)wp <= kFirstButton + (int)g_dialog.actions->size())
+                StopCountdown(dialog);
+                if (dialog.actions && (int)wp > kFirstButton && (int)wp <= kFirstButton + (int)dialog.actions->size())
                 {
-                    RunAction(hwnd, (*g_dialog.actions)[wp - kFirstButton - 1]);
+                    RunAction(hwnd, (*dialog.actions)[wp - kFirstButton - 1]);
                     return S_FALSE; // stays open
                 }
                 break;
             case TDN_HYPERLINK_CLICKED:
                 OpenUrl(hwnd, (LPCWSTR)lp);
-                StopCountdown();
+                StopCountdown(dialog);
                 break;
             case TDN_DESTROYED:
-                Unhook();
-                if (g_dialog.taskbarIcon) DestroyIcon(g_dialog.taskbarIcon);
-                g_dialog = {};
+                Unhook(dialog);
+                if (dialog.taskbarIcon) DestroyIcon(dialog.taskbarIcon);
+                dialog.taskbarIcon = nullptr;
                 break;
             }
             return S_OK;
@@ -144,12 +148,11 @@ namespace ual::ui::taskdialog
         tdc.pszContent = content.c_str();
         tdc.pfCallback = DialogProc;
         SetMainIcon(tdc, TD_ERROR_ICON);
-        g_dialog.countdown = false;
-        g_dialog.actions = &actions;
+        DialogState dialog;
+        dialog.actions = &actions;
+        tdc.lpCallbackData = (LONG_PTR)&dialog;
         int clicked = 0;
-        bool shown = SUCCEEDED(TaskDialogIndirect(&tdc, &clicked, nullptr, nullptr));
-        g_dialog.actions = nullptr;
-        return shown;
+        return SUCCEEDED(TaskDialogIndirect(&tdc, &clicked, nullptr, nullptr));
     }
 
     bool ChooseOverloadFolder(const std::vector<Choice>& choices, int& result)
@@ -175,7 +178,9 @@ namespace ual::ui::taskdialog
         tdc.pszFooterIcon = TD_INFORMATION_ICON;
         tdc.pfCallback = DialogProc;
         SetMainIcon(tdc, TD_WARNING_ICON);
-        g_dialog.countdown = true;
+        DialogState dialog;
+        dialog.countdown = true;
+        tdc.lpCallbackData = (LONG_PTR)&dialog;
         int clicked = 0;
         if (FAILED(TaskDialogIndirect(&tdc, &clicked, nullptr, nullptr))) return false;
         if (clicked == IDCANCEL) result = kChoiceCancelled;

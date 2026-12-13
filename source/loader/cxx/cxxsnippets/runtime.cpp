@@ -54,7 +54,7 @@ class LoadedModule final : public Module
     std::vector<FunctionRange> functions;
     std::vector<std::pair<size_t, Loc>> lines; // sorted by offset
     std::vector<std::string> files;
-    std::vector<std::pair<void **, void (*)(void *)>> handles;
+    std::vector<std::pair<void **, ReleaseHook>> handles;
 #ifdef _WIN64
     std::vector<RUNTIME_FUNCTION> unwind;
     bool registered = false;
@@ -139,12 +139,10 @@ class LoadedModule final : public Module
             RunShutdown(&crash);
         }
         stopped = true;
+        // The handles stay set: a thread still inside a hook can call the original.
         for (auto i = handles.rbegin(); i != handles.rend(); ++i)
-        {
             if (*i->first)
-                i->second(*i->first);
-            *i->first = nullptr;
-        }
+                i->second(*i->first, &owner);
         owner.Release();
         owner.RevertWrites();
     }
@@ -195,13 +193,18 @@ void *Resolve(const Options &options, const std::string &name)
     if (options.resolve)
         if (auto address = options.resolve(name))
             return address;
+    // The host comes last: the loader exports the functions of every DLL it can stand in for, but only
+    // those of the DLL it is named after work.
+    HMODULE host = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)&Resolve, &host);
     HMODULE modules[1024];
     DWORD bytes = 0;
     if (EnumProcessModules(GetCurrentProcess(), modules, sizeof(modules), &bytes))
         for (size_t i = 0; i < std::min<size_t>(bytes / sizeof(HMODULE), 1024); ++i)
-            if (auto proc = GetProcAddress(modules[i], name.c_str()))
-                return (void *)proc;
-    return nullptr;
+            if (modules[i] != host)
+                if (auto proc = GetProcAddress(modules[i], name.c_str()))
+                    return (void *)proc;
+    return (void *)GetProcAddress(host, name.c_str());
 }
 std::unique_ptr<Module> Load(TranslationUnit &u, Image &image, const SourceManager &sm)
 {
@@ -293,7 +296,7 @@ std::unique_ptr<Module> Load(TranslationUnit &u, Image &image, const SourceManag
     for (auto v : u.globals)
         if (!v->external && v->type->IsStruct() && v->type->st->handle)
         {
-            auto release = (void (*)(void *))BuiltinSymbol(v->type->st->release);
+            auto release = (ReleaseHook)BuiltinSymbol(v->type->st->release);
             if (!release)
                 Error(v->loc, "unresolved handle release");
             m->handles.push_back({(void **)(m->data + v->offset), release});
@@ -314,7 +317,10 @@ std::unique_ptr<Module> Load(TranslationUnit &u, Image &image, const SourceManag
     {
         char message[96];
         snprintf(message, sizeof(message), "crashed during global initialization (exception 0x%08lX)", code);
-        Error(m->LocOf(at), message); // m is destroyed: whatever it did is undone
+        Loc loc = m->LocOf(at);
+        m->Unload();
+        m.release(); // stays mapped, other threads may be in a hook it installed
+        Error(loc, message);
     }
     m->initialized = true;
     return m;

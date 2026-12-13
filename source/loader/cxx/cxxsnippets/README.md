@@ -30,7 +30,8 @@ Built as part of Ultimate ASI Loader (project `cxxsnippets`, a static library
 with safetyhook, Zydis and Hooking.Patterns). The tests are
 `ual_cxxsnippets_tests.exe` (`tests/cxxsnippets`): unit checks, a differential
 comparison with MSVC, and the use cases in `tests/cxxsnippets/cases/*.cxx`, each
-run through the engine and as an MSVC-built DLL (`case-<name>.dll`).
+run through the engine and as an MSVC-built DLL (`case-<name>.dll`). An argument
+runs one test, or one language case of `corpus.cpp`, by name.
 
 ## Host API
 
@@ -76,8 +77,11 @@ reports.
 `Unload()` stops a snippet without freeing it. It runs `Shutdown`, releases its
 hooks and owned objects, and restores every byte changed by its memory writes
 (`WriteMemory`, `WriteMemoryRaw`, `MakeNOP`, `MakeJMP`, `MakeCALL`), newest
-first, each location to its oldest bytes. The code stays mapped so calls still
-running on other threads can finish; it is freed with the `Module`. Direct
+first, each location to its oldest bytes. The code and the memory of removed
+hooks stay mapped, so calls still running on other threads can finish and call
+the original; both are freed with the `Module`. `Unload()` doesn't wait for
+those calls. After a crash during global initialization the module is unloaded
+the same way and stays mapped. Direct
 stores through pointers are not tracked.
 
 `Find("name")` returns the address of an externally visible function or
@@ -87,7 +91,8 @@ and calling convention. `CodeSize()` is the machine code size; `DataSize()`
 includes globals and string literals.
 
 Symbols resolve in this order: built-in functions, `Options.symbols`,
-`Options.resolve`, then exports of DLLs already loaded in the process. A used
+`Options.resolve`, exports of DLLs already loaded in the process, then exports
+of the module the engine is linked into. A used
 symbol that doesn't resolve is a compile error. `Options.defines`,
 `includeDirs` and `headers` supply command-line defines, include directories
 and in-memory headers. In-memory header names ignore case and slash direction
@@ -134,8 +139,8 @@ constructors and destructors, operator overloading, exceptions, lambda captures
 and the C++ standard library. The small built-in `cstdint`, `cstddef`, `cstdio`
 and `cstring` headers provide selected types and C functions only.
 
-Also missing for now: passing or returning aggregates by value (use references
-or pointers), out-of-class member definitions, bitfields, `new`/`delete`
+Also missing for now: passing or returning aggregates by value (an error, also
+in calls through function pointers; use references or pointers), out-of-class member definitions, bitfields, `new`/`delete`
 expressions, generic lambdas, mixed-width adjacent strings, lifetime extension
 of temporaries bound to references, and packing pragmas. Scalar `constexpr`
 functions can be evaluated in constant expressions, recursion and control flow
@@ -164,12 +169,14 @@ compiler, not an ISO C++ implementation.
   inline, mid, VMT and VM hook factories. Inline and mid hooks expose reset,
   enable, disable, enabled, target address and boolean state. Inline and VM
   hooks expose original function pointers and calls in each calling
-  convention, unsafe forms included. VMT/VM methods follow the real library's
-  API.
+  convention, unsafe forms included. `call` takes no lock, and returns zero for
+  an inline hook that is empty or was reset. VMT/VM methods follow the real
+  library's API.
 
 Hook handles must be globals or temporaries; automatic hook-handle variables
 and handle copies are rejected. Assignment releases the previous handle and
-`= {}` clears it. Temporary handles are released at the end of the full
+`= {}` clears it: the hook is removed at once, its memory is freed with the
+module. Temporary handles are released at the end of the full
 expression, including temporaries used as method receivers. Stop threads the
 snippet created and let callbacks finish before destroying a module: code and
 data addresses it returned are only valid while it is alive.
@@ -193,7 +200,7 @@ the frame register: expressions push temporaries, so unwinding (exceptions,
 crash reports, stack walks) goes through RBP instead of a fixed stack pointer.
 
 Tests run compiled functions in-process, compare the same corpus against MSVC
-over 5,000 input/result pairs, and run seven isolated use cases both through
+over 5,000 input/result pairs and one result per language case, and run seven isolated use cases both through
 the engine and as native DLLs against golden files: minimal, multiple,
 threadsafe, midhook, vmthook, PeekMessage hooks and the pattern patch above.
 The unit suite also covers temporary and global hook cleanup, code protection,

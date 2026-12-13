@@ -12,13 +12,14 @@ enum class Tok
     Char,
     String,
     Punct,
+    Invalid, // not a C++ token: an error where it is used, `str` is the message
     End,
 };
 
 struct Token
 {
     Tok kind = Tok::End;
-    std::string text; // identifier / punctuator spelling, raw literal spelling
+    std::string text; // spelling in the source
     Loc loc;
     bool bol = false;   // first token on its line
     bool space = false; // whitespace before it

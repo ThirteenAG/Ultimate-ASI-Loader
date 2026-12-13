@@ -403,6 +403,16 @@ class Generator
             Bytes({0x52, 0x50});
         depth += 8;
     }
+    // Stores the value on the stack at the address in EAX/RAX, and leaves the value there.
+    void PopStore(Type *type)
+    {
+        if (x64)
+            Bytes({0x48, 0x89, 0xc1, 0x58});
+        else
+            Bytes({0x89, 0xc1, 0x58, 0x5a});
+        depth -= 8;
+        Store(type);
+    }
     void PopAddress()
     {
         if (x64)
@@ -568,6 +578,8 @@ class Generator
         {
             if (e->bytes.size())
             {
+                while (image.data.size() % ty.SizeOf(e->type->base))
+                    image.data.push_back(0);
                 e->offset = image.data.size();
                 image.data.insert(image.data.end(), e->bytes.begin(), e->bytes.end());
                 e->bytes.clear();
@@ -724,9 +736,13 @@ class Generator
         void *release = resolve(type->st->release);
         if (!release)
             Error(fn->loc, "missing hook release binding");
+        Relocation owner{};
+        owner.owner = true;
+        Byte(0x50); // the owner's address goes through EAX/RAX too
+        Pointer(owner);
         if (x64)
         {
-            Bytes({0x48, 0x89, 0xc1});
+            Bytes({0x48, 0x89, 0xc2, 0x59});
             size_t area = 32 + (depth % 16 ? 8 : 0);
             StackSub(area);
             RawCall(release);
@@ -734,10 +750,10 @@ class Generator
         }
         else
         {
-            Byte(0x50);
-            depth += 4;
+            Bytes({0x59, 0x50, 0x51});
+            depth += 8;
             RawCall(release);
-            StackAdd(4);
+            StackAdd(8);
         }
     }
     void Discard(Expr *e)
@@ -760,7 +776,9 @@ class Generator
             incoming = Num(0, type);
         }
         auto release = Num((uintptr_t)resolve(type->st->release), ty.Pointer(ty.Void()));
-        Value(Host("cxxsnippets_assign", type, {address, incoming, release}));
+        auto owner = Num(0, ty.Pointer(ty.Void()));
+        owner->op = "owner";
+        Value(Host("cxxsnippets_assign", type, {address, incoming, release, owner}));
     }
     void Intrinsic(Expr *e)
     {
@@ -852,26 +870,16 @@ class Generator
             std::vector<Expr *> callArgs(args.begin() + 1, args.end());
             for (auto a : callArgs)
                 sig.params.push_back(a->type);
-            auto target = Host(vm       ? "cxxsnippets_vm_original"
-                               : unsafe ? "cxxsnippets_inline_original"
-                                        : "cxxsnippets_inline_enter",
-                               ty.Pointer(ty.Function(sig)), {args[0]});
+            auto target = Host(vm ? "cxxsnippets_vm_original" : "cxxsnippets_inline_original", ty.Pointer(ty.Function(sig)),
+                               {args[0]});
             auto call = u.arena.New<Expr>();
             call->kind = EK::Call;
             call->a = target;
             call->type = e->type;
             call->args = std::move(callArgs);
-            Value(call);
             if (!vm && !unsafe)
-            {
-                Push();
-                Value(Host("cxxsnippets_inline_leave", ty.Void(), {args[0]}));
-                if (x64)
-                    Byte(0x58);
-                else
-                    Bytes({0x58, 0x5a});
-                depth -= 8;
-            }
+                call->op = "optional";
+            Value(call);
             return;
         }
         Error(e->loc, "unknown intrinsic '" + op + "'");
@@ -898,6 +906,9 @@ class Generator
             Push();
         }
         size_t n = e->args.size();
+        // A hook without an original returns zero, like safetyhook's call().
+        bool optional = e->op == "optional";
+        size_t missing = 0, called = 0;
         if (x64)
         {
             size_t area = std::max<size_t>(32, n * 8);
@@ -931,7 +942,21 @@ class Generator
                 image.relocations.push_back(r);
             }
             else
+            {
+                if (optional)
+                {
+                    Bytes({0x4d, 0x85, 0xdb});
+                    missing = Jump(4);
+                }
                 Bytes({0x41, 0xff, 0xd3});
+                if (optional)
+                {
+                    called = Jump();
+                    Patch(missing, Here());
+                    Bytes({0x31, 0xc0, 0x0f, 0x57, 0xc0});
+                    Patch(called, Here());
+                }
+            }
             StackAdd(area + (n + 1) * 8);
             if (sig.ret->IsFloating())
                 Bytes({0x66, 0x48, 0x0f, 0x7e, 0xc0});
@@ -943,6 +968,7 @@ class Generator
             int regCount = 0;
             std::vector<int> registers(n, -1);
             auto cc = sig.conv;
+            bool callerCleans = cc == CallConv::Cdecl || cc == CallConv::Default;
             for (size_t i = 0; i < n; ++i)
             {
                 if (cc == CallConv::Thiscall && i == 0)
@@ -984,9 +1010,28 @@ class Generator
             else
             {
                 StackLoad(0, pushed + n * 8);
+                if (optional)
+                {
+                    Bytes({0x85, 0xc0});
+                    missing = Jump(4);
+                }
                 Bytes({0xff, 0xd0});
+                if (optional)
+                {
+                    called = Jump();
+                    Patch(missing, Here());
+                    if (!callerCleans)
+                    {
+                        Bytes({0x81, 0xc4});
+                        Dword((uint32_t)pushed);
+                    }
+                    Bytes({0x31, 0xc0, 0x31, 0xd2});
+                    if (sig.ret->IsFloating())
+                        Bytes({0xd9, 0xee});
+                    Patch(called, Here());
+                }
             }
-            if (cc == CallConv::Cdecl || cc == CallConv::Default)
+            if (callerCleans)
                 StackAdd(pushed);
             else
                 depth -= pushed;
@@ -998,7 +1043,7 @@ class Generator
                 StackLoad(0, 0);
                 StackLoad(2, 4);
                 StackAdd(8);
-                if (sig.ret == ty.Float())
+                if (sig.ret->kind == TK::Float)
                     Convert(ty.Double(), ty.Float());
             }
             else if (ty.SizeOf(sig.ret) < 8)
@@ -1176,11 +1221,7 @@ class Generator
         case EK::Binary: {
             if (e->c)
             {
-                Address(e->a);
-                Push();
-                Load(e->type);
-                Convert(e->type, e->c->a->type);
-                Push();
+                // The right side runs first, it may change what the left side refers to.
                 Value(e->b);
                 if (e->c->offset)
                 {
@@ -1188,11 +1229,21 @@ class Generator
                     Imm(e->c->offset);
                     Arithmetic(2, ty.PtrDiffT());
                 }
+                Push();
+                Address(e->a);
+                Push();
+                Load(e->type);
+                Convert(e->type, e->c->a->type);
+                Push();
+                StackLoad(0, 16);
+                if (!x64)
+                    StackLoad(2, 20);
                 static const std::vector<std::string> ops = {"+", "-", "*", "/", "%", "<<", ">>", "&", "|", "^"};
                 auto i = std::find(ops.begin(), ops.end(), e->c->op);
                 Arithmetic((int)(i - ops.begin()), e->c->a->type);
                 Convert(e->c->type, e->type);
                 PopAddress();
+                StackAdd(8);
                 Store(e->type);
                 return;
             }
@@ -1214,11 +1265,10 @@ class Generator
                     CopyAggregate(e->a, e->b, e->type);
                     return;
                 }
-                Address(e->a);
-                Push();
                 Value(e->b);
-                PopAddress();
-                Store(e->type);
+                Push();
+                Address(e->a);
+                PopStore(e->type);
                 return;
             }
             if (e->op == "&&" || e->op == "||")
@@ -1258,7 +1308,61 @@ class Generator
             Error(e->loc, "initializer list is not a scalar expression");
         }
     }
-    void Init(VarDecl *var, Expr *init, Type *type, size_t offset = 0)
+    static bool PlainStruct(Type *type)
+    {
+        return type->IsStruct() && !type->st->handle && !type->st->value;
+    }
+    // Default member initializers apply to a variable without an initializer too.
+    static bool HasDefaults(Type *type)
+    {
+        while (type->IsArray())
+            type = type->base;
+        return PlainStruct(type) && std::any_of(type->st->fields.begin(), type->st->fields.end(),
+                                                [](const FieldInfo &f) { return f.init || HasDefaults(f.type); });
+    }
+    // True if the initializer sets every element, so nothing has to be zeroed first.
+    bool SetsAll(Type *type, Expr *init)
+    {
+        if (init && init->kind == EK::String && type->IsArray())
+            return init->bytes.size() == ty.SizeOf(type);
+        if (init && init->kind != EK::InitList)
+            return true;
+        if (type->IsArray())
+            return init && init->args.size() == type->count &&
+                   std::all_of(init->args.begin(), init->args.end(), [&](Expr *e) { return SetsAll(type->base, e); });
+        if (!PlainStruct(type))
+            return init != nullptr;
+        size_t i = 0;
+        for (auto &f : type->st->fields)
+        {
+            if (!SetsAll(f.type, init && i < init->args.size() ? init->args[i] : f.init))
+                return false;
+            ++i;
+            if (type->st->isUnion)
+                return ty.SizeOf(f.type) == type->st->size;
+        }
+        return true;
+    }
+    void Init(VarDecl *var, Expr *init, Type *type)
+    {
+        // Elements without an initializer are zero. Module data starts as zero, locals are cleared here.
+        bool aggregate = PlainStruct(type) || (type->IsArray() && (init || HasDefaults(type)));
+        if (aggregate && !var->global && !SetsAll(type, init))
+        {
+            auto variable = u.arena.New<Expr>();
+            variable->kind = EK::Variable;
+            variable->type = type;
+            variable->var = var;
+            auto address = u.arena.New<Expr>();
+            address->kind = EK::Unary;
+            address->op = "&";
+            address->a = variable;
+            address->type = ty.Pointer(type);
+            Value(Host("memset", ty.Pointer(ty.Void()), {address, Num(0, ty.Int()), Num(ty.SizeOf(type), ty.SizeT())}));
+        }
+        InitElement(var, init, type, 0);
+    }
+    void InitElement(VarDecl *var, Expr *init, Type *type, size_t offset)
     {
         if (type->IsStruct() && (type->st->handle || type->st->value))
         {
@@ -1276,7 +1380,7 @@ class Generator
             InitScalar(var, init, type, offset);
             return;
         }
-        if (!init && !type->IsStruct())
+        if (!init && !HasDefaults(type))
             return;
         if (type->IsArray())
         {
@@ -1289,21 +1393,18 @@ class Generator
                     Expr num;
                     num.type = ty.Basic(TK::UChar);
                     num.value = (uint8_t)init->bytes[i];
-                    Init(var, &num, num.type, offset + i);
+                    InitScalar(var, &num, num.type, offset + i);
                 }
                 return;
             }
             if (init && init->kind != EK::InitList)
                 Error(init->loc, "array initializer must be a list");
-            if (init && init->args.size() > type->count)
+            size_t given = init ? init->args.size() : 0;
+            if (given > type->count)
                 Error(init->loc, "too many array initializers");
-            for (size_t i = 0; i < type->count; ++i)
-            {
-                Expr zero;
-                zero.type = type->base;
-                Init(var, init && i < init->args.size() ? init->args[i] : &zero, type->base,
-                     offset + i * ty.SizeOf(type->base));
-            }
+            size_t count = HasDefaults(type) ? type->count : given;
+            for (size_t i = 0; i < count; ++i)
+                InitElement(var, i < given ? init->args[i] : nullptr, type->base, offset + i * ty.SizeOf(type->base));
             return;
         }
         if (type->IsStruct())
@@ -1324,15 +1425,10 @@ class Generator
                 CopyAggregate(&member, init, type);
                 return;
             }
-            if (init && init->args.size() > type->st->fields.size())
-                Error(init->loc, "too many struct initializers");
             size_t i = 0;
             for (auto &f : type->st->fields)
             {
-                Expr zero;
-                zero.type = f.type;
-                Expr *value = init && i < init->args.size() ? init->args[i] : f.init ? f.init : &zero;
-                Init(var, value, f.type, offset + f.offset);
+                InitElement(var, init && i < init->args.size() ? init->args[i] : f.init, f.type, offset + f.offset);
                 ++i;
                 if (type->st->isUnion)
                     break;
@@ -1772,7 +1868,7 @@ class Generator
             else
             {
                 Push();
-                Bytes({ret == ty.Float() ? uint8_t(0xd9) : uint8_t(0xdd), 0x04, 0x24});
+                Bytes({ret->kind == TK::Float ? uint8_t(0xd9) : uint8_t(0xdd), 0x04, 0x24});
                 StackAdd(8);
             }
         }

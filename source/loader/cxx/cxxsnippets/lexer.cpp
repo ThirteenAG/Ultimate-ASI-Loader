@@ -463,36 +463,71 @@ struct Lexer
             t.kind = Tok::End;
             return false;
         }
+        size_t start = i;
+        try
+        {
+            Read(t);
+        }
+        catch (const CompileError &e)
+        {
+            // text skipped by #if, or given to #error or #include, doesn't have to be C++
+            SkipInvalid(start);
+            t.kind = Tok::Invalid;
+            t.loc = e.loc;
+            t.str = e.message;
+        }
+        if (t.kind == Tok::String || t.kind == Tok::Char || t.kind == Tok::Invalid)
+            t.text = s.substr(start, i - start);
+        return true;
+    }
+    void SkipInvalid(size_t start)
+    {
+        size_t quote = start;
+        while (IdentStart(At(quote)))
+            ++quote;
+        if (At(quote) == '"' || At(quote) == '\'')
+        {
+            size_t end = quote + 1;
+            while (end < s.size() && s[end] != s[quote] && s[end] != '\n')
+                end += s[end] == '\\' && At(end + 1) != '\n' ? 2 : 1;
+            i = At(end) == s[quote] ? end + 1 : quote + 1;
+        }
+        else if (i == start)
+            ++i;
+    }
+
+    void Read(Token &t)
+    {
         char c = Cur();
         // string / char prefixes
         if (c == 'L' && (At(i + 1) == '"' || At(i + 1) == '\''))
         {
             ++i;
             Quoted(t, Cur(), 2);
-            return true;
+            return;
         }
         if (c == 'L' && At(i + 1) == 'R' && At(i + 2) == '"')
         {
             ++i;
             RawString(t, 2);
-            return true;
+            return;
         }
         if (c == 'u' && At(i + 1) == '8' && At(i + 2) == '"')
         {
             i += 2;
             Quoted(t, '"', 1);
-            return true;
+            return;
         }
         if (c == 'u' && At(i + 1) == '8' && At(i + 2) == 'R' && At(i + 3) == '"')
         {
             i += 2;
             RawString(t, 1);
-            return true;
+            return;
         }
         if (c == 'R' && At(i + 1) == '"')
         {
             RawString(t, 1);
-            return true;
+            return;
         }
         if (IdentStart(c))
         {
@@ -501,21 +536,21 @@ struct Lexer
                 ++i;
             t.kind = Tok::Ident;
             t.text = s.substr(start, i - start);
-            return true;
+            return;
         }
         if (isdigit((unsigned char)c) || (c == '.' && isdigit((unsigned char)At(i + 1))))
         {
             Number(t);
-            return true;
+            return;
         }
         if (c == '"' || c == '\'')
         {
             Quoted(t, c, 1);
-            return true;
+            return;
         }
         static const char *puncts[] = {"...", "<<=", ">>=", "->*", "::", "->", "++", "--", "<<", ">>",
                                        "<=",  ">=",  "==",  "!=",  "&&", "||", "+=", "-=", "*=", "/=",
-                                       "%=",  "&=",  "|=",  "^=",  "##", ".*", "[[", "]]"};
+                                       "%=",  "&=",  "|=",  "^=",  "##", ".*"};
         for (const char *p : puncts)
         {
             size_t n = strlen(p);
@@ -524,7 +559,7 @@ struct Lexer
                 t.kind = Tok::Punct;
                 t.text = p;
                 i += n;
-                return true;
+                return;
             }
         }
         if (strchr("+-*/%&|^~!=<>?:;,.()[]{}#", c))
@@ -532,7 +567,7 @@ struct Lexer
             t.kind = Tok::Punct;
             t.text = std::string(1, c);
             ++i;
-            return true;
+            return;
         }
         Error(t.loc, std::string("unexpected character '") + c + "'");
     }

@@ -207,12 +207,25 @@ template <typename H> bool Disable(H &hook)
     Frozen(hook.target(), hook.original_bytes().size(), [&] { ok = bool(hook.disable()); });
     return ok;
 }
-struct Inline
+// A removed hook's trampoline and stub are freed with the module: another thread may be in them, or about
+// to call the original.
+template <typename H> struct Hook
 {
-    SafetyHookInline hook;
-    std::recursive_mutex mutex;
+    H hook;
+    bool reset = false;
+    bool released = false; // still called through, never enabled again
+    explicit operator bool() const
+    {
+        return !reset;
+    }
 };
-void *InlineNew(void *target, void *dest, int flags)
+template <typename H> void Destroy(void *hook)
+{
+    delete static_cast<H *>(hook);
+}
+using Inline = Hook<SafetyHookInline>;
+using Mid = Hook<SafetyHookMid>;
+Inline *InlineNew(void *target, void *dest, int flags)
 {
     auto p = std::make_unique<Inline>();
     p->hook = safetyhook::create_inline(target, dest, SafetyHookInline::StartDisabled);
@@ -220,156 +233,129 @@ void *InlineNew(void *target, void *dest, int flags)
         return nullptr;
     return p.release();
 }
-void InlineRelease(void *handle)
+Mid *MidNew(void *target, void (*dest)(SafetyHookContext &), int flags)
 {
-    auto p = static_cast<Inline *>(handle);
-    if (!p)
-        return;
-    // a thread between inline_enter and inline_leave (calling the original) still owns the mutex: wait for it
-    p->mutex.lock();
-    (void)Disable(p->hook);
-    p->mutex.unlock();
-    delete p;
-}
-void InlineReset(Inline *p)
-{
-    if (p)
-    {
-        std::lock_guard<std::recursive_mutex> lock(p->mutex);
-        (void)Disable(p->hook);
-        p->hook.reset();
-    }
-}
-bool InlineBool(Inline *p)
-{
-    return p && bool(p->hook);
-}
-bool InlineEnable(Inline *p)
-{
-    return p && Enable(p->hook);
-}
-bool InlineDisable(Inline *p)
-{
-    return p && Disable(p->hook);
-}
-bool InlineEnabled(Inline *p)
-{
-    return p && p->hook.enabled();
-}
-uintptr_t InlineTarget(Inline *p)
-{
-    return p ? p->hook.target_address() : 0;
-}
-void *InlineOriginal(Inline *p)
-{
-    return p ? p->hook.original<void *>() : nullptr;
-}
-void *InlineEnter(Inline *p)
-{
-    if (!p)
-        return nullptr;
-    p->mutex.lock();
-    return InlineOriginal(p);
-}
-void InlineLeave(Inline *p)
-{
-    if (p)
-        p->mutex.unlock();
-}
-SafetyHookMid *MidNew(void *target, void (*dest)(SafetyHookContext &), int flags)
-{
-    auto p = std::make_unique<SafetyHookMid>(safetyhook::create_mid(target, dest, SafetyHookMid::StartDisabled));
-    if (!*p || (!(flags & SafetyHookMid::StartDisabled) && !Enable(*p)))
+    auto p = std::make_unique<Mid>();
+    p->hook = safetyhook::create_mid(target, dest, SafetyHookMid::StartDisabled);
+    if (!p->hook || (!(flags & SafetyHookMid::StartDisabled) && !Enable(p->hook)))
         return nullptr;
     return p.release();
 }
-void MidRelease(void *handle)
+template <typename H> void HookRelease(void *handle, BuiltinOwner *owner)
 {
-    auto p = static_cast<SafetyHookMid *>(handle);
-    if (p)
-        (void)Disable(*p);
-    delete p;
+    auto p = static_cast<H *>(handle);
+    if (!p)
+        return;
+    p->released = true;
+    (void)Disable(p->hook);
+    owner->Retain(p, Destroy<H>);
 }
-void MidReset(SafetyHookMid *p)
+template <typename H> void HookReset(H *p)
 {
     if (p)
     {
-        (void)Disable(*p);
-        p->reset();
+        (void)Disable(p->hook);
+        p->reset = true;
     }
 }
-bool MidBool(SafetyHookMid *p)
+template <typename H> bool HookBool(H *p)
 {
-    return p && bool(*p);
+    return p && *p;
 }
-bool MidEnable(SafetyHookMid *p)
+template <typename H> bool HookEnable(H *p)
 {
-    return p && Enable(*p);
+    return p && *p && !p->released && Enable(p->hook);
 }
-bool MidDisable(SafetyHookMid *p)
+template <typename H> bool HookDisable(H *p)
 {
-    return p && Disable(*p);
+    return p && Disable(p->hook);
 }
-bool MidEnabled(SafetyHookMid *p)
+template <typename H> bool HookEnabled(H *p)
 {
-    return p && p->enabled();
+    return p && p->hook.enabled();
 }
-uintptr_t MidTarget(SafetyHookMid *p)
+template <typename H> uintptr_t HookTarget(H *p)
 {
-    return p ? p->target_address() : 0;
+    return p && *p ? p->hook.target_address() : 0;
 }
-SafetyHookVmt *VmtNew(void *object)
+void *InlineOriginal(Inline *p)
+{
+    return p && *p ? p->hook.original<void *>() : nullptr;
+}
+struct Vmt
+{
+    SafetyHookVmt hook;
+    void *object;
+};
+Vmt *VmtNew(void *object)
 {
     auto result = SafetyHookVmt::create(object);
     if (!result)
         return nullptr;
-    return new SafetyHookVmt(std::move(*result));
+    return new Vmt{std::move(*result), object};
 }
-void VmtRelease(void *p)
-{
-    delete static_cast<SafetyHookVmt *>(p);
-}
-void VmtReset(SafetyHookVmt *p)
+void VmtReset(Vmt *p)
 {
     if (p)
-        p->reset();
+        p->hook.remove(p->object);
 }
-bool VmtBool(SafetyHookVmt *p)
+void VmtRelease(void *handle, BuiltinOwner *owner)
+{
+    auto p = static_cast<Vmt *>(handle);
+    if (!p)
+        return;
+    VmtReset(p);
+    owner->Retain(p, Destroy<Vmt>);
+}
+bool VmtBool(Vmt *p)
 {
     return p != nullptr;
 }
-SafetyHookVm *VmNew(SafetyHookVmt **vmt, size_t index, void *dest)
+struct Vm
+{
+    SafetyHookVm hook;
+    void *original;
+};
+Vm *VmNew(Vmt **vmt, size_t index, void *dest)
 {
     if (!vmt || !*vmt)
         return nullptr;
-    auto result = (*vmt)->hook_method(index, dest);
+    auto result = (*vmt)->hook.hook_method(index, dest);
     if (!result)
         return nullptr;
-    return new SafetyHookVm(std::move(*result));
+    void *original = result->original<void *>();
+    return new Vm{std::move(*result), original};
 }
-void VmRelease(void *p)
+void VmRelease(void *handle, BuiltinOwner *owner)
 {
-    delete static_cast<SafetyHookVm *>(p);
+    auto p = static_cast<Vm *>(handle);
+    if (!p)
+        return;
+    p->hook.reset();
+    owner->Retain(p, Destroy<Vm>);
 }
-void VmReset(SafetyHookVm *p)
+void VmReset(Vm *p)
 {
     if (p)
-        p->reset();
+    {
+        p->hook.reset();
+        p->original = nullptr;
+    }
 }
-bool VmBool(SafetyHookVm *p)
+void *VmOriginal(Vm *p)
 {
-    return p && p->original<void *>();
+    return p ? p->original : nullptr;
 }
-void *VmOriginal(SafetyHookVm *p)
+bool VmBool(Vm *p)
 {
-    return p ? p->original<void *>() : nullptr;
+    return VmOriginal(p) != nullptr;
 }
-void *Assign(void **slot, void *value, void (*release)(void *))
+void *Assign(void **slot, void *value, ReleaseHook release, BuiltinOwner *owner)
 {
     if (*slot != value)
     {
         if (*slot)
-            release(*slot);
+            release(*slot, owner);
         *slot = value;
     }
     return value;
@@ -624,24 +610,22 @@ void *HostSymbol(const std::string &name)
                                                           BIND("cxxsnippets_static_enter", StaticEnter),
                                                           BIND("cxxsnippets_static_leave", StaticLeave),
                                                           BIND("cxxsnippets_inline_new", InlineNew),
-                                                          BIND("cxxsnippets_inline_release", InlineRelease),
-                                                          BIND("cxxsnippets_inline_reset", InlineReset),
-                                                          BIND("cxxsnippets_inline_bool", InlineBool),
-                                                          BIND("cxxsnippets_inline_enable", InlineEnable),
-                                                          BIND("cxxsnippets_inline_disable", InlineDisable),
-                                                          BIND("cxxsnippets_inline_enabled", InlineEnabled),
-                                                          BIND("cxxsnippets_inline_target", InlineTarget),
+                                                          BIND("cxxsnippets_inline_release", HookRelease<Inline>),
+                                                          BIND("cxxsnippets_inline_reset", HookReset<Inline>),
+                                                          BIND("cxxsnippets_inline_bool", HookBool<Inline>),
+                                                          BIND("cxxsnippets_inline_enable", HookEnable<Inline>),
+                                                          BIND("cxxsnippets_inline_disable", HookDisable<Inline>),
+                                                          BIND("cxxsnippets_inline_enabled", HookEnabled<Inline>),
+                                                          BIND("cxxsnippets_inline_target", HookTarget<Inline>),
                                                           BIND("cxxsnippets_inline_original", InlineOriginal),
-                                                          BIND("cxxsnippets_inline_enter", InlineEnter),
-                                                          BIND("cxxsnippets_inline_leave", InlineLeave),
                                                           BIND("cxxsnippets_mid_new", MidNew),
-                                                          BIND("cxxsnippets_mid_release", MidRelease),
-                                                          BIND("cxxsnippets_mid_reset", MidReset),
-                                                          BIND("cxxsnippets_mid_bool", MidBool),
-                                                          BIND("cxxsnippets_mid_enable", MidEnable),
-                                                          BIND("cxxsnippets_mid_disable", MidDisable),
-                                                          BIND("cxxsnippets_mid_enabled", MidEnabled),
-                                                          BIND("cxxsnippets_mid_target", MidTarget),
+                                                          BIND("cxxsnippets_mid_release", HookRelease<Mid>),
+                                                          BIND("cxxsnippets_mid_reset", HookReset<Mid>),
+                                                          BIND("cxxsnippets_mid_bool", HookBool<Mid>),
+                                                          BIND("cxxsnippets_mid_enable", HookEnable<Mid>),
+                                                          BIND("cxxsnippets_mid_disable", HookDisable<Mid>),
+                                                          BIND("cxxsnippets_mid_enabled", HookEnabled<Mid>),
+                                                          BIND("cxxsnippets_mid_target", HookTarget<Mid>),
                                                           BIND("cxxsnippets_vmt_new", VmtNew),
                                                           BIND("cxxsnippets_vmt_release", VmtRelease),
                                                           BIND("cxxsnippets_vmt_reset", VmtReset),
