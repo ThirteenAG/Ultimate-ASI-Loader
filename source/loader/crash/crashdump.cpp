@@ -138,16 +138,9 @@ namespace crashdump
             }
         }
 
-        // Inside the loader the reporter can't recover from a wait on its locks, so it is given up once it makes no
-        // progress for a while. Otherwise the usual timeout applies. MiniDumpWriteDump suspends this thread while it
-        // collects, which is why nothing in there may load a DLL (see HookDumpLoads, WarmUpDump).
-        void WaitForReport()
+        // Waits for the report until it makes no progress for a while
+        void WaitWhileReporting()
         {
-            if (!g.crash.insideLoader)
-            {
-                WaitForSingleObject(g.done, Timeout());
-                return;
-            }
             constexpr DWORD kStall = 15000;
             LONG seen = g.progress;
             ULONGLONG last = GetTickCount64(), start = last;
@@ -161,6 +154,17 @@ namespace crashdump
                 }
                 if (now - last > kStall || now - start > Timeout()) return;
             }
+        }
+
+        // Inside the loader the reporter can't recover from a wait on its locks, so it is given up once it makes no
+        // progress for a while. Otherwise the usual timeout applies. MiniDumpWriteDump suspends this thread while it
+        // collects, which is why nothing in there may load a DLL (see HookDumpLoads, WarmUpDump).
+        void WaitForReport()
+        {
+            if (!g.crash.insideLoader)
+                WaitForSingleObject(g.done, Timeout());
+            else
+                WaitWhileReporting();
         }
 
         // The exception a game filter is handling. A game's crash handler often tears the game down before it returns
@@ -820,17 +824,31 @@ namespace crashdump
             }
         }
 
+        // The game can also exit on its own, on a thread that knows nothing of the crash on another one: that would cut
+        // the report off. A thread inside the loader must not wait, the reporter may need the lock it holds.
+        void FinishReportBeforeExit()
+        {
+            DWORD self = GetCurrentThreadId();
+            if (!g.crashing || !g.done || self == g.reporterId || self == g.crash.threadId || InsideLoader()) return;
+            WaitWhileReporting();
+        }
+
         decltype(&ExitProcess) oExitProcess = nullptr;
         void WINAPI hkExitProcess(UINT code)
         {
             ReportFromGameFilter();
+            FinishReportBeforeExit();
             oExitProcess(code);
         }
 
         decltype(&TerminateProcess) oTerminateProcess = nullptr;
         BOOL WINAPI hkTerminateProcess(HANDLE process, UINT code)
         {
-            if (GameFilterException() && (process == GetCurrentProcess() || GetProcessId(process) == GetCurrentProcessId())) ReportFromGameFilter();
+            if ((GameFilterException() || g.crashing) && (process == GetCurrentProcess() || GetProcessId(process) == GetCurrentProcessId()))
+            {
+                ReportFromGameFilter();
+                FinishReportBeforeExit();
+            }
             return oTerminateProcess(process, code);
         }
 

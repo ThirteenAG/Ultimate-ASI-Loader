@@ -131,9 +131,10 @@ void Init() { CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr); }
 )";
     sb.Write(L"scripts/later.cxx", text);
     RunOptions o;
-    o.timeoutMs = 20000;
-    auto r = sb.Run({ L"trigger:Sleep", L"wait:5000" }, o);
-    CHECK_MSG(r.exitCode != 0, "the crash ends the game");
+    o.timeoutMs = 60000;
+    auto r = sb.Run({ L"trigger:Sleep", L"wait:-1" }, o); // only the crash ends the game
+    REQUIRE_MSG(!r.timedOut, "the process hung");
+    CHECK_EQ(r.exitCode, (DWORD)EXCEPTION_ACCESS_VIOLATION);
     int line = LineOf(text, "return *p");
     std::string expect = "scripts\\later.cxx line " + std::to_string(line) + ", in Worker";
     REQUIRE(sb.Exists(L"dinput8.log"));

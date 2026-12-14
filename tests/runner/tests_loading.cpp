@@ -1027,6 +1027,23 @@ ARCH_TEST("crash reports: a crash on another thread is reported", "[crashdumps]"
     CHECK(Contains(rep.text, "Other threads"));
 }
 
+ARCH_TEST("crash reports: a game that exits while a crash on another thread is reported leaves a complete report", "[crashdumps]")
+{
+    Sandbox sb(arch);
+    sb.Loader();
+    sb.Host(L"dinput8");
+    sb.Mkdir(L"CrashDumps");
+    RunOptions o;
+    o.timeoutMs = 60000;
+    auto r = sb.Run({ L"crashthreadexit" }, o);
+    REQUIRE_MSG(!r.timedOut, "the process hung");
+    // the crash can end the process before the game's own exit does
+    CHECK_MSG(r.exitCode == 0 || r.exitCode == (DWORD)EXCEPTION_ACCESS_VIOLATION, std::to_string(r.exitCode));
+    auto rep = OnlyReport(sb, true);
+    CHECK(Contains(rep.text, "EXCEPTION_ACCESS_VIOLATION"));
+    CHECK(Contains(rep.text, "Other threads"));
+}
+
 // The crashed thread holds the loader's locks there; a reporter that loads a DLL waits for them for good.
 ARCH_TEST("crash reports: a crash inside a DLL load notification is reported", "[crashdumps]")
 {

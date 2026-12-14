@@ -33,6 +33,7 @@
 //   throw:<message>              unhandled std::runtime_error(message)
 //   stackoverflow                unbounded recursion
 //   crashthread                  access violation on a new thread
+//   crashthreadexit              the same, and return once its crash report has been started
 //   crashnotify:<dll>            LoadLibraryW(dll), access violation in a DLL load notification (loader locks held)
 //   scenario:<name>[|args]       run an in-process scenario from scenarios_*.cpp
 //   stubcall                     Sleep(0) from the stub section (ual_host_stub.exe only)
@@ -801,6 +802,16 @@ int wmain(int argc, wchar_t** argv)
             h.Emit(Base("crashthread", L""));
             HANDLE t = CreateThread(nullptr, 0, CrashThread, nullptr, 0, nullptr);
             WaitForSingleObject(t, INFINITE);
+        }
+        else if (verb == L"crashthreadexit")
+        {
+            h.Emit(Base("crashthreadexit", L""));
+            CloseHandle(CreateThread(nullptr, 0, CrashThread, nullptr, 0, nullptr));
+            WIN32_FIND_DATAW fd;
+            HANDLE log;
+            while ((log = FindFirstFileW(L"CrashDumps\\*.log", &fd)) == INVALID_HANDLE_VALUE) Sleep(1);
+            FindClose(log);
+            break;
         }
         else if (verb == L"scenario")
         {
