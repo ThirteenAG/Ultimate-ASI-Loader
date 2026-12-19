@@ -199,12 +199,12 @@ namespace ual::proxy
             else
             {
                 path = SystemDirectory() + self.name;
-                m = LoadLibraryW(path.c_str());
+                m = LoadSystemLibrary(path);
                 // xinput1_1..1_3 come with the DirectX redistributable and are often missing.
                 // The system XInput is compatible.
                 if (!m && !strcmp(entry->proxy, "xinput"))
                     for (const wchar_t* alt : { L"xinput1_4.dll", L"xinput9_1_0.dll" })
-                        if ((m = LoadLibraryW((SystemDirectory() + alt).c_str())) != nullptr) break;
+                        if ((m = LoadSystemLibrary(SystemDirectory() + alt)) != nullptr) break;
             }
             if (!m)
             {
@@ -403,7 +403,7 @@ namespace ual::proxy
         if (thunks.empty()) return result;
         // mapped as an image resource, so no DllMain runs and no imports are resolved
         auto path = SystemDirectory() + std::wstring(dllName);
-        if (HMODULE image = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_AS_IMAGE_RESOURCE | LOAD_LIBRARY_AS_DATAFILE))
+        if (HMODULE image = LoadSystemLibrary(path, LOAD_LIBRARY_AS_IMAGE_RESOURCE | LOAD_LIBRARY_AS_DATAFILE))
         {
             ForEachNamedExport((const BYTE*)((uintptr_t)image & ~(uintptr_t)3), [&](WORD ordinal, const char* name) {
                 if (auto e = EntryOf(thunks, name)) set(ordinal, e);

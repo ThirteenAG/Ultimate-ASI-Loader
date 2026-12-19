@@ -13,6 +13,9 @@ namespace ual
     std::wstring KnownFolder(REFKNOWNFOLDERID id);
     std::wstring SystemDirectory();                  // with trailing backslash
 
+    // LoadLibraryExW for a DLL in the system folder, never redirected to a DLL of the same name in the game folder
+    HMODULE LoadSystemLibrary(const std::wstring& path, DWORD flags = 0);
+
     bool FileExists(const std::wstring& path);       // false for directories
     bool DirectoryExists(const std::wstring& path);
 

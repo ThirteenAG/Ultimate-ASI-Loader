@@ -2,6 +2,7 @@
 #include <psapi.h>
 #include "strings.hpp"
 #include <shlobj.h>
+#include <winternl.h>
 
 namespace ual
 {
@@ -48,6 +49,21 @@ namespace ual
         std::wstring s = n && n < MAX_PATH ? std::wstring(buf, n) : KnownFolder(FOLDERID_System);
         if (!s.empty() && s.back() != L'\\') s += L'\\';
         return s;
+    }
+
+    // With DLL redirection on (the machine-wide DevOverrideEnable setting), Windows takes a DLL of the same name from
+    // the game folder even for a full path: the loader itself, or a proxy like Xidi's. Its functions would then call themselves until the stack runs out. The flag that turns redirection
+    // on is off during this load; other threads loading at the same time get the default search, nothing worse.
+    HMODULE LoadSystemLibrary(const std::wstring& path, DWORD flags)
+    {
+        constexpr LONG dllRedirectionLocal = 0x1000; // RTL_USER_PROC_DLL_REDIRECTION_LOCAL
+        auto processFlags = (volatile LONG*)((BYTE*)NtCurrentTeb()->ProcessEnvironmentBlock->ProcessParameters + 8);
+        const bool redirected = InterlockedAnd(processFlags, ~dllRedirectionLocal) & dllRedirectionLocal;
+        HMODULE module = LoadLibraryExW(path.c_str(), nullptr, flags);
+        const DWORD error = GetLastError();
+        if (redirected) InterlockedOr(processFlags, dllRedirectionLocal);
+        SetLastError(error);
+        return module;
     }
 
     bool FileExists(const std::wstring& path)
