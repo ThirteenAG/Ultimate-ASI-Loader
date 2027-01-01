@@ -29,6 +29,8 @@ namespace runner
         fs::path missingDepProbe() const { return tests / L"probe_missingdep.asi"; }
         fs::path fakeOriginal() const { return tests / L"ual_fake_original.dll"; }
         fs::path stubVorbis() const { return tests / L"stubs" / L"vorbis.dll"; }
+        fs::path stubOverlay() const { return tests / L"stubs" / L"gameoverlayrenderer.dll"; }
+        fs::path stubApphelp() const { return tests / L"stubs" / L"apphelp.dll"; }
         fs::path virtualFileServer() const { return bin.parent_path().parent_path() / L"x64" / bin.filename() / L"VirtualFileServer.exe"; }
         bool available() const;
         std::string missing() const;

@@ -7,6 +7,8 @@
 --   ual_missing_dependency.dll
 --   ual_fake_original.dll    stand-in for an original DLL (<name>Hooked.dll tests)
 --   stubs\vorbis.dll         the game's vorbis.dll, used by the x86 built-in vorbisfile
+--   stubs\gameoverlayrenderer.dll, stubs\apphelp.dll
+--                            an overlay and a Windows compatibility fix around Direct3DCreate9 (Win32)
 --   ual_host.exe             test "game" that loads proxies at run time
 --   ual_host_<proxy>.exe     test "game" that statically imports <proxy>.dll
 --   ual_unit_tests.exe       white-box unit tests, compiled with the loader sources
@@ -104,6 +106,20 @@ test_project("ual_stub_vorbis", "SharedLib")
    targetname "vorbis"
    targetdir (root .. "/" .. testsdir .. "/stubs")
    files { root .. "/tests/probe/stub_vorbis.cpp", root .. "/tests/probe/stub_vorbis.def" }
+
+-- hook and wrap Direct3DCreate9, loaded by the host scenario direct3d9_attach
+test_project("ual_stub_overlay", "SharedLib")
+   only_platform "Win32"
+   targetname "gameoverlayrenderer"
+   targetdir (root .. "/" .. testsdir .. "/stubs")
+   files { root .. "/tests/probe/stub_overlay.cpp" }
+test_project("ual_stub_apphelp", "SharedLib")
+   only_platform "Win32"
+   targetname "apphelp"
+   targetdir (root .. "/" .. testsdir .. "/stubs")
+   includedirs { root .. "/external/injector/minhook/include" }
+   files { root .. "/tests/probe/stub_apphelp.cpp", root .. "/external/injector/minhook/src/**.c" }
+   vpaths { ["external/*"] = root .. "/external/**" }
 
 test_project("ual_host_core", "StaticLib")
    targetdir (root .. "/build/lib/%{cfg.platform}/%{cfg.buildcfg}")

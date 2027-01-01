@@ -235,6 +235,23 @@ namespace ual::vfs
         });
     }
 
+    bool HasReplacement(const wchar_t* path)
+    {
+        std::wstring key;
+        const auto folders = OverloadSpec::Parse(GetSettings().overloadFromFolder).folders;
+        if (folders.empty() || !MakeKey(path, key)) return false;
+        const auto packages = ScanPackages(GameDir() + L"packages");
+        for (const auto& folder : folders)
+        {
+            const bool absolute = folder.size() > 1 && (folder[1] == L':' || (folder[0] == L'\\' && folder[1] == L'\\'));
+            if (FileExists((absolute ? folder : GameDir() + folder) + L"\\" + key)) return true;
+            for (const auto& p : packages)
+                for (const auto& e : p.archive->Entries())
+                    if (!e.directory && IEquals(e.path, folder + L"\\" + key)) return true;
+        }
+        return false;
+    }
+
     std::vector<std::wstring> PluginFolders()
     {
         return PhysicalLayerRoots();

@@ -139,7 +139,8 @@ function ual_loader_sources(p, v)
          files { p .. "external/vorbis/lib/" .. n .. ".c" }
       end
       links { "d3d9", "delayimp" }
-      linkoptions { "/DELAYLOAD:d3d9.dll" } -- only d3d8to9 uses it
+      linkoptions { "/DELAYLOAD:d3d9.dll" } -- only d3d8to9 uses it, see proxy/d3d9_create.cpp
+      includedirs { p .. "external/injector/minhook/src" } -- hde/hde32.h
    filter { "platforms:Win32", "files:**.c" } -- third-party C: libogg, libvorbis, vorbisfile.c, minhook, miniz
       disablewarnings { "4244", "4267", "4305", "4996", "4018", "4100", "4189", "4554", "4706" }
    filter { "platforms:Win32", "configurations:Release" }

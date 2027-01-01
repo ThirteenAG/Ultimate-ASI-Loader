@@ -773,6 +773,119 @@ WIN32_TEST("without UseD3D8to9 Direct3DCreate8 comes from the system d3d8.dll", 
     REQUIRE_SCENARIO(r, "d3d8to9");
 }
 
+WIN32_TEST("UseD3D8to9=1 loads d3d9.dll together with the original d3d8.dll", "[x86][d3d8]")
+{
+    struct { const wchar_t* expected; bool inDllMain; } cases[] = { { L"1", false }, { L"1", true }, { L"0", false }, { L"game", false }, { L"update", false } };
+    for (auto& c : cases)
+    {
+        const wchar_t* expected = c.expected;
+        INFO(ut::narrow(expected) + (c.inDllMain ? ", DontLoadFromDllMain=0" : ""));
+        bool game = !wcscmp(expected, L"game"), update = !wcscmp(expected, L"update");
+        Sandbox sb(arch);
+        sb.Loader(L"d3d8.dll");
+        sb.Host();
+        if (game) sb.Copy(arch.fakeOriginal(), L"d3d9.dll");
+        if (update) sb.Copy(arch.fakeOriginal(), L"update/d3d9.dll");
+        sb.Ini(L"global.ini", L"GlobalSets", L"UseD3D8to9", game || update ? L"1" : expected);
+        if (c.inDllMain) sb.Ini(L"global.ini", L"GlobalSets", L"DontLoadFromDllMain", L"0");
+        auto r = sb.Run({ L"load:d3d8.dll", L"trigger:Sleep", std::wstring(L"scenario:direct3d9_loaded|") + expected });
+        REQUIRE_SCENARIO(r, "direct3d9_loaded");
+    }
+}
+
+// An overlay and a Windows compatibility fix can both sit in front of the Direct3DCreate9 that d3d8to9 calls.
+// If the overlay is there before d3d9.dll, it hooks the function and the wrapper, and continues with the wrapper.
+namespace
+{
+    RunResult CreateDirect3D9(Sandbox& sb, const std::wstring& attach, bool overlayFirst, const std::wstring& calls, bool d3d8to9 = true)
+    {
+        sb.Loader(L"d3d8.dll");
+        sb.Host();
+        sb.Copy(sb.arch.stubOverlay(), L"stubs/gameoverlayrenderer.dll");
+        sb.Copy(sb.arch.stubApphelp(), L"stubs/apphelp.dll");
+        sb.Ini(L"global.ini", L"GlobalSets", L"UseD3D8to9", d3d8to9 ? L"1" : L"0");
+        std::vector<std::wstring> actions = { L"load:d3d8.dll", L"trigger:Sleep" };
+        actions.insert(overlayFirst ? actions.begin() : actions.end(), L"scenario:direct3d9_attach|" + attach);
+        actions.push_back(L"scenario:direct3d9_create|" + calls);
+        return sb.Run(actions);
+    }
+
+    void ExpectDirect3D9(const RunResult& r)
+    {
+        CHECK_EQ(r.exitCode, (DWORD)0);
+        REQUIRE_SCENARIO(r, "direct3d9_attach");
+        REQUIRE_SCENARIO(r, "direct3d9_create");
+        ExpectNoDialogs(r);
+    }
+}
+
+WIN32_TEST("d3d8to9: an overlay that attaches after the loader hooks Direct3DCreate9 once", "[x86][d3d8]")
+{
+    Sandbox sb(arch);
+    ExpectDirect3D9(CreateDirect3D9(sb, L"wrapper, overlay", false, L"2|2"));
+    CHECK(!sb.Exists(L"d3d8.log"));
+}
+
+WIN32_TEST("d3d8to9: an overlay and a compatibility wrapper that call each other are separated", "[x86][d3d8]")
+{
+    Sandbox sb(arch);
+    ExpectDirect3D9(CreateDirect3D9(sb, L"wrapper, overlay", true, L"2|0"));
+    auto log = sb.Read(L"d3d8.log");
+    CHECK_MSG(log.find("The overlay now continues with the function.") != std::string::npos, log);
+}
+
+WIN32_TEST("d3d8to9: goes past an overlay and a compatibility wrapper that can't be separated", "[x86][d3d8]")
+{
+    Sandbox sb(arch);
+    ExpectDirect3D9(CreateDirect3D9(sb, L"wrapper, overlay, read-only", true, L"0|0"));
+    auto log = sb.Read(L"d3d8.log");
+    CHECK_MSG(log.find("the overlay's pointer isn't writable") != std::string::npos, log);
+}
+
+WIN32_TEST("d3d8to9: a loop that can't be avoided shows a message instead of a crash", "[x86][d3d8][ui]")
+{
+    Sandbox sb(arch);
+    auto r = CreateDirect3D9(sb, L"wrapper, overlay, other file", true, L"0|0");
+    CHECK_EQ(r.exitCode, (DWORD)ERROR_CANCELLED);
+    REQUIRE_EQ(r.dialogs.size(), (size_t)1);
+    CHECK_MSG(r.dialogs.front().Contains(L"Direct3D 9") && r.dialogs.front().Contains(L"Steam") && r.dialogs.front().Contains(L"d3d8.log"),
+              ut::narrow(r.dialogs.front().AllText()));
+    auto log = sb.Read(L"d3d8.log");
+    CHECK_MSG(log.find("Direct3DCreate9 calls itself endlessly") != std::string::npos, log);
+    CHECK_MSG(log.find("apphelp.dll+0x") != std::string::npos && log.find("d3d9.dll+0x") != std::string::npos, log);
+    ForgiveUserInterference(r);
+}
+
+WIN32_TEST("d3d8to9: an overlay hook that can't be followed is logged and stays in use", "[x86][d3d8]")
+{
+    Sandbox sb(arch);
+    ExpectDirect3D9(CreateDirect3D9(sb, L"wrapper, overlay, hidden", true, L"2|2"));
+    auto log = sb.Read(L"d3d8.log");
+    CHECK_MSG(log.find("Couldn't find out where the hook continues") != std::string::npos, log);
+    CHECK_MSG(log.find("apphelp.dll+0x") != std::string::npos && log.find("gameoverlayrenderer.dll+0x") != std::string::npos, log);
+}
+
+WIN32_TEST("d3d8to9: an overlay or a compatibility wrapper alone is called once", "[x86][d3d8]")
+{
+    struct { const wchar_t* attach; bool overlayFirst; const wchar_t* calls; } cases[] = {
+        { L"none", false, L"0|0" }, { L"wrapper", false, L"0|2" }, { L"overlay", false, L"2|0" }, { L"overlay", true, L"2|0" },
+    };
+    for (auto& c : cases)
+    {
+        INFO(ut::narrow(c.attach) + (c.overlayFirst ? ", before the loader" : ""));
+        Sandbox sb(arch);
+        ExpectDirect3D9(CreateDirect3D9(sb, c.attach, c.overlayFirst, c.calls));
+        CHECK(!sb.Exists(L"d3d8.log"));
+    }
+}
+
+WIN32_TEST("without UseD3D8to9 an overlay and a compatibility wrapper around Direct3DCreate9 don't matter", "[x86][d3d8]")
+{
+    Sandbox sb(arch);
+    ExpectDirect3D9(CreateDirect3D9(sb, L"wrapper, overlay", true, L"0|0", false));
+    CHECK(!sb.Exists(L"d3d8.log"));
+}
+
 WIN32_TEST("xlive.dll makes the executable's code section writable", "[x86][xlive]")
 {
     Sandbox sb(arch);

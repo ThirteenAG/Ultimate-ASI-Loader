@@ -476,6 +476,123 @@ HOST_SCENARIO(d3d8to9)
 #endif
 }
 
+// args: 0 not loaded, 1 loaded, game or update not loaded, the one from that folder is used when something needs it
+HOST_SCENARIO(direct3d9_loaded)
+{
+    auto d3d9 = GetModuleHandleW(L"d3d9.dll");
+    if (args == L"game" || args == L"update")
+    {
+        host.Check(!d3d9, "d3d9.dll isn't loaded yet");
+        d3d9 = LoadLibraryW(L"d3d9.dll");
+    }
+    host.CheckEq(d3d9 != nullptr, args != L"0", "d3d9.dll is loaded");
+    wchar_t path[MAX_PATH] = {};
+    if (d3d9) GetModuleFileNameW(d3d9, path, MAX_PATH);
+    host.CheckEq(_wcsicmp(path, (ExeDir() + L"\\d3d9.dll").c_str()) == 0, args == L"game", "d3d9.dll comes from the game folder");
+    host.CheckEq(_wcsicmp(path, (ExeDir() + L"\\update\\d3d9.dll").c_str()) == 0, args == L"update", "d3d9.dll comes from the update folder");
+}
+
+#if !defined(_WIN64)
+namespace
+{
+    struct
+    {
+        bool(*hook)(void*, bool) = nullptr;
+        void(*makePointerReadOnly)() = nullptr;
+        void*(*function)(HMODULE) = nullptr;
+        void* wrapper = nullptr;
+        bool hidden = false, readOnly = false, otherFile = false, hooked = true;
+    } g_overlay;
+
+    struct DllNotification
+    {
+        ULONG flags;
+        const struct { USHORT length, maximum; wchar_t* text; } *path, *name;
+        HMODULE module;
+        ULONG size;
+    };
+
+    // Direct3DCreate9 as an overlay sees it while d3d9.dll is loading: first the function, then the wrapper
+    void CALLBACK OnDllLoaded(ULONG reason, const DllNotification* dll, void*)
+    {
+        if (reason != 1 || _wcsnicmp(dll->name->text, L"d3d9.dll", dll->name->length / sizeof(wchar_t))) return;
+        auto& o = g_overlay;
+        o.hooked = o.hook(o.function(dll->module), o.hidden);
+        if (o.wrapper && !o.hidden) o.hooked = o.hook(o.wrapper, false) && o.hooked;
+        if (o.readOnly) o.makePointerReadOnly();
+        if (o.otherFile)
+        {
+            // The module no longer matches its file
+            auto stamp = (DWORD*)((BYTE*)dll->module + ((IMAGE_DOS_HEADER*)dll->module)->e_lfanew + offsetof(IMAGE_NT_HEADERS, FileHeader.TimeDateStamp));
+            DWORD old;
+            VirtualProtect(stamp, sizeof(*stamp), PAGE_READWRITE, &old);
+            *stamp ^= 1;
+            VirtualProtect(stamp, sizeof(*stamp), old, &old);
+        }
+    }
+}
+#endif
+
+// A Windows compatibility fix (stubs\apphelp.dll) and an overlay (stubs\gameoverlayrenderer.dll) around Direct3DCreate9.
+// args: wrapper, overlay, both or none; options: hidden, read-only, other file
+HOST_SCENARIO(direct3d9_attach)
+{
+#if defined(_WIN64)
+    host.Skip("d3d8 is 32-bit only");
+#else
+    auto has = [&](const wchar_t* word) { return args.find(word) != std::wstring::npos; };
+    auto overlay = LoadLibraryW((ExeDir() + L"\\stubs\\gameoverlayrenderer.dll").c_str());
+    auto apphelp = LoadLibraryW((ExeDir() + L"\\stubs\\apphelp.dll").c_str());
+    if (!host.Check(overlay && apphelp, "the stand-ins are loaded")) return;
+    auto& o = g_overlay;
+    o.hook = Fn<bool(*)(void*, bool)>(overlay, "Hook");
+    o.makePointerReadOnly = Fn<void(*)()>(overlay, "MakePointerReadOnly");
+    o.function = Fn<void*(*)(HMODULE)>(apphelp, "Function");
+    o.hidden = has(L"hidden"), o.readOnly = has(L"read-only"), o.otherFile = has(L"other file");
+    if (has(L"wrapper") && !host.Check((o.wrapper = Fn<void*(*)()>(apphelp, "Wrap")()) != nullptr, "Direct3DCreate9 is wrapped")) return;
+    if (!has(L"overlay")) return;
+
+    if (auto d3d9 = GetModuleHandleW(L"d3d9.dll"))
+    {
+        o.hooked = o.hook(o.wrapper ? o.wrapper : o.function(d3d9), false);
+    }
+    else
+    {
+        void* cookie = nullptr;
+        auto registerNotification = Fn<LONG(NTAPI*)(ULONG, void*, void*, void**)>(GetModuleHandleW(L"ntdll.dll"), "LdrRegisterDllNotification");
+        host.Check(registerNotification && registerNotification(0, (void*)OnDllLoaded, nullptr, &cookie) == 0, "the overlay waits for d3d9.dll");
+    }
+#endif
+}
+
+// args: expected calls of the overlay, of the wrapper
+HOST_SCENARIO(direct3d9_create)
+{
+#if defined(_WIN64)
+    host.Skip("d3d8 is 32-bit only");
+#else
+    if (!host.RequireUal()) return;
+    auto arg = Split(args, L'|');
+    auto create8 = Fn<void*(WINAPI*)(UINT)>(host.ual.module, "Direct3DCreate8");
+    void* d3d8 = create8 ? create8(220) : nullptr;
+    host.Check(create8 != nullptr, "Direct3DCreate8 returned");
+    void* d3d = nullptr;
+    if (!g_overlay.readOnly) // without the pointer the loader can help only its own call
+    {
+        // DirectShow calls it too when a game plays a video
+        auto d3d9 = GetModuleHandleW(L"d3d9.dll");
+        auto create9 = d3d9 ? Fn<void*(WINAPI*)(UINT)>(d3d9, "Direct3DCreate9") : nullptr;
+        if (create9) d3d = create9(D3D_SDK_VERSION);
+        host.Check(true, "Direct3DCreate9 returned to a second caller");
+    }
+    host.Check(g_overlay.hooked, "the overlay's hooks are installed");
+    host.CheckEq(Fn<int(*)()>(GetModuleHandleW((ExeDir() + L"\\stubs\\gameoverlayrenderer.dll").c_str()), "Calls")(), _wtoi(arg[0].c_str()), "calls of the overlay");
+    host.CheckEq(Fn<int(*)()>(GetModuleHandleW((ExeDir() + L"\\stubs\\apphelp.dll").c_str()), "Calls")(), _wtoi(arg[1].c_str()), "calls of the wrapper");
+    for (void* object : { d3d8, d3d })
+        if (object) (*reinterpret_cast<ULONG(WINAPI***)(void*)>(object))[2](object);
+#endif
+}
+
 HOST_SCENARIO(exe_text_writable)
 {
     bool expect = args == L"1";

@@ -9,6 +9,9 @@ namespace ual::vfs
     // configured and installs the file hooks if needed.
     void Setup();
 
+    // Whether one of the configured folders or a package for it has this file. Works before Setup.
+    bool HasReplacement(const wchar_t* path);
+
     // Active update folders on disk, absolute, no trailing backslash. ASI plugins load from them too.
     std::vector<std::wstring> PluginFolders();
 

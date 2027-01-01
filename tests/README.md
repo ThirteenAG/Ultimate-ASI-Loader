@@ -32,6 +32,7 @@ The test projects produce, in `bin\<arch>\Release\tests`:
 | `probe_ordinal.asi` | Plugin importing `dsound.dll` by ordinal |
 | `probe_early.asi`, `probe_early_noinit.asi`, `probe_early_importer.asi`, `probe_missingdep_early.asi` | Plugins marked `UAL_EARLY` (`tests/probe/early.rc`): the probe, the probe without `InitializeASI`, the probe importing `probe.asi`, and `probe_missingdep.asi` |
 | `ual_fake_original.dll` | Stand-in for an original DLL (`<name>Hooked.dll` chaining) that returns sentinel values |
+| `stubs\gameoverlayrenderer.dll`, `stubs\apphelp.dll` (Win32) | Stand-ins for an overlay and a Windows compatibility fix around `Direct3DCreate9`, used by the D3D8 to D3D9 tests |
 | `stubs\vorbis.dll` (Win32) | Stand-in for a game's `vorbis.dll`, used by the built-in vorbisfile of the 32-bit loader |
 | `ual_unit_tests.exe`, `ual_tests.exe` | Test runners |
 

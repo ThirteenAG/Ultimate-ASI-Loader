@@ -5,6 +5,7 @@
 #include "../core/pe.hpp"
 #include "../core/strings.hpp"
 #include "../core/log.hpp"
+#include "../vfs/vfs.hpp"
 #include "../../compat/xidi/xidi.hpp"
 #ifndef _WIN64
 #include "../../compat/vorbisfile/vorbisfile.hpp"
@@ -198,6 +199,13 @@ namespace ual::proxy
             }
             else
             {
+#ifndef _WIN64
+                // Before the Steam Overlay attaches: in a d3d9.dll loaded after it, it can hook Direct3DCreate9
+                // and Windows' compatibility wrapper of it, which then call each other, see d3d9_create.cpp.
+                // A d3d9.dll in the game folder or an update folder is left to the delay loaded import.
+                if (!strcmp(entry->proxy, "d3d8") && GetSettings().useD3D8to9 && !FileExists(Self().exeDir + L"d3d9.dll") && !vfs::HasReplacement(L"d3d9.dll"))
+                    LoadSystemLibrary(SystemDirectory() + L"d3d9.dll");
+#endif
                 path = SystemDirectory() + self.name;
                 m = LoadSystemLibrary(path);
                 // xinput1_1..1_3 come with the DirectX redistributable and are often missing.
