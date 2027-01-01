@@ -815,7 +815,9 @@ namespace
         CHECK_EQ(r.exitCode, (DWORD)0);
         REQUIRE_SCENARIO(r, "direct3d9_attach");
         REQUIRE_SCENARIO(r, "direct3d9_create");
-        ExpectNoDialogs(r);
+        // d3d8to9 shows a message where the DirectX End-User Runtime is missing, as on the build machine.
+        for (auto& d : r.dialogs)
+            CHECK_MSG(d.Contains(L"d3dx9_43.dll"), ut::narrow(d.AllText()));
     }
 }
 
